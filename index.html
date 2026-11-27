@@ -49,6 +49,9 @@
   <div id="root"></div>
 
   <script type="text/babel">
+ // ============================================================
+        //  ★★★ 配置區域：請填入您的 Supabase 專案資訊 (winding(S1~S4))★★★
+        // ============================================================
     const DEFAULT_SUPABASE_URL = "https://uczyrbaqojhcetqaqzcw.supabase.co";
     const DEFAULT_SUPABASE_KEY = "sb_publishable_rj4tdbDeW0i95WiDEqlcOQ_5ysQR8If";
 
@@ -399,52 +402,17 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       const [newMaintForm, setNewMaintForm] = useState({ issue: "", startTime: "", endTime: "", note: "" });
       const [editingMaintId, setEditingMaintId] = useState(null);
 
-      // 全區域跨班/跨機台維修紀錄查詢彈出視窗 State
-      const [showMaintQueryModal, setShowMaintQueryModal] = useState(false);
-      const [maintQueryDate, setMaintQueryDate] = useState(todayStr);
-      const [maintQueryShift, setMaintQueryShift] = useState("ALL");
-      const [maintQueryMachine, setMaintQueryMachine] = useState("ALL");
-      const [maintQueryMatStatus, setMaintQueryMatStatus] = useState("ALL"); // P/M 料況選單篩選
-      const [maintQueryKeyword, setMaintQueryKeyword] = useState("");
-
+      // 班別人員名單與出勤狀態
       const [squadRosters, setSquadRosters] = useState({
         S1: INITIAL_OPERATORS_POOL_S1,
         S2: INITIAL_OPERATORS_POOL_S2,
         S3: INITIAL_OPERATORS_POOL_S3,
         S4: INITIAL_OPERATORS_POOL_S4
       });
-
       const [scheduledShifts, setScheduledShifts] = useState({});
+      const [attendanceMap, setAttendanceMap] = useState({});
 
-      const [skillGroups, setSkillGroups] = useState(() => {
-        const saved = localStorage.getItem("mfg_board_skill_groups_v4");
-        try {
-          const parsed = saved ? JSON.parse(saved) : null;
-          if (Array.isArray(parsed) && parsed.length > 0) return parsed;
-        } catch(e){}
-        return DEFAULT_SKILL_GROUPS;
-      });
-
-      const [attendanceMap, setAttendanceMap] = useState(() => {
-        const saved = localStorage.getItem("mfg_board_attendance_v6");
-        return saved ? JSON.parse(saved) : {};
-      });
-
-      const [showGroupModal, setShowGroupModal] = useState(false);
-      const [selectedGroupId, setSelectedGroupId] = useState(null);
-      const [allowCrossGroup, setAllowCrossGroup] = useState(false);
-
-      const [userRole, setUserRole] = useState(null);
-      const [adminPassword, setAdminPassword] = useState(() => {
-        return localStorage.getItem("mfg_board_admin_pw_v3") || "0000";
-      });
-      const [inputPassword, setInputPassword] = useState("");
-      const [loginError, setLoginError] = useState("");
-
-      const [showChangePwModal, setShowChangePwModal] = useState(false);
-      const [pwForm, setPwForm] = useState({ oldPw: "", newPw: "", confirmPw: "" });
-      const [pwError, setPwError] = useState("");
-
+      // 離職管理狀態
       const [resignedEmployees, setResignedEmployees] = useState(() => {
         const saved = localStorage.getItem("mfg_board_resigned_v1");
         return saved ? JSON.parse(saved) : [];
@@ -452,104 +420,136 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       const [showResignModal, setShowResignModal] = useState(false);
       const [resignForm, setResignForm] = useState({ name: "", date: todayStr });
 
+      // 技能分組狀態
+      const [skillGroups, setSkillGroups] = useState(() => {
+        const saved = localStorage.getItem("mfg_board_skill_groups_v1");
+        return saved ? JSON.parse(saved) : DEFAULT_SKILL_GROUPS;
+      });
+      const [showGroupModal, setShowGroupModal] = useState(false);
+      const [selectedGroupId, setSelectedGroupId] = useState("sg-1");
+      const [groupSearchTerm, setGroupSearchTerm] = useState("");
+
+      // 權限與密碼管理
+      const [userRole, setUserRole] = useState(null);
+      const [adminPassword, setAdminPassword] = useState(() => localStorage.getItem("mfg_board_admin_pw_v3") || "0000");
+      const [inputPassword, setInputPassword] = useState("");
+      const [loginError, setLoginError] = useState("");
+      const [showChangePwModal, setShowChangePwModal] = useState(false);
+      const [pwForm, setPwForm] = useState({ oldPw: "", newPw: "", confirmPw: "" });
+      const [pwError, setPwError] = useState("");
+
+      // 提醒、對話框與其他 Modal 狀態
+      const [noticeMessage, setNoticeMessage] = useState(null);
       const [confirmDialog, setConfirmDialog] = useState({ open: false, title: "", message: "", onConfirm: null });
+      const [showUnsavedPrompt, setShowUnsavedPrompt] = useState(false);
+      const [pendingAction, setPendingAction] = useState(null);
 
-      const allEmployees = useMemo(() => {
-        const set = new Set();
-        Object.values(squadRosters).forEach(list => list.forEach(name => set.add(name)));
-        return Array.from(set).sort((a, b) => a.localeCompare(b, 'zh-TW'));
-      }, [squadRosters]);
-
-      // Filters & Search
+      // 篩選、搜尋與時間狀態
       const [filterType, setFilterType] = useState("ALL");
       const [filterStatus, setFilterStatus] = useState("ALL");
       const [filterMatStatus, setFilterMatStatus] = useState("ALL");
       const [searchTerm, setSearchTerm] = useState("");
-      const [groupSearchTerm, setGroupSearchTerm] = useState("");
-      const [activeTabPool, setActiveTabPool] = useState("duty");
-      const [noticeMessage, setNoticeMessage] = useState(null);
+      const [currentTime, setCurrentTime] = useState(() => new Date().toLocaleTimeString('zh-TW', { hour12: false }));
 
-      // Drag and Drop state
+      // 機台管理、拖曳排序與指派 Modal 狀態
       const [draggedMachineId, setDraggedMachineId] = useState(null);
-
-      // 狀態選項拖曳 State
       const [draggedStatusId, setDraggedStatusId] = useState(null);
-
       const [assignModal, setAssignModal] = useState({ open: false, machineId: null, role: null });
+      const [activeTabPool, setActiveTabPool] = useState("duty");
+      const [allowCrossGroup, setAllowCrossGroup] = useState(false);
+
+      // 機況與料況 Modal 狀態
       const [statusModal, setStatusModal] = useState({ open: false, machineId: null, type: null });
       const [isManagingStatuses, setIsManagingStatuses] = useState(false);
+      const [newStatusForm, setNewStatusForm] = useState({ label: "", colorIndex: 0 });
       const [editingStatusId, setEditingStatusId] = useState(null);
       const [editingStatusLabel, setEditingStatusLabel] = useState("");
-      const [newStatusForm, setNewStatusForm] = useState({ label: "", colorIndex: 0 });
 
+      // 匯出、新增機台與機台顏色 Modal 狀態
       const [showExportModal, setShowExportModal] = useState(false);
       const [showAddModal, setShowAddModal] = useState(false);
-      const [machineColorModal, setMachineColorModal] = useState({ open: false, machineId: null });
-
       const [isManagingTypes, setIsManagingTypes] = useState(false);
+      const [newTypeName, setNewTypeName] = useState("");
       const [editingTypeIndex, setEditingTypeIndex] = useState(null);
       const [editingTypeValue, setEditingTypeValue] = useState("");
-      const [newTypeName, setNewTypeName] = useState("");
+      const [newMachine, setNewMachine] = useState({
+        type: INITIAL_MACHINE_TYPES[0] || "",
+        name: "",
+        operator: "",
+        backup: "",
+        mStatus: "正常運轉",
+        matStatus: ""
+      });
+      const [machineColorModal, setMachineColorModal] = useState({ open: false, machineId: null });
 
-      const [newMachine, setNewMachine] = useState({ type: "羅得B", name: "", operator: "", backup: "", mStatus: "正常運轉", matStatus: "" });
-      const [currentTime, setCurrentTime] = useState(new Date().toLocaleString('zh-TW', { hour12: false }));
+      // 跨班維修查詢 Modal 狀態
+      const [showMaintQueryModal, setShowMaintQueryModal] = useState(false);
+      const [maintQueryDate, setMaintQueryDate] = useState(todayStr);
+      const [maintQueryShift, setMaintQueryShift] = useState("ALL");
+      const [maintQueryMachine, setMaintQueryMachine] = useState("ALL");
+      const [maintQueryMatStatus, setMaintQueryMatStatus] = useState("ALL");
+      const [maintQueryKeyword, setMaintQueryKeyword] = useState("");
 
-      const [pendingAction, setPendingAction] = useState(null);
-      const [showUnsavedPrompt, setShowUnsavedPrompt] = useState(false);
-
+      // 判斷是否有未同步變更
       const isDirty = useMemo(() => {
-        if (userRole !== 'admin') return false;
         if (!savedSnapshot) return false;
-        return JSON.stringify(machines) !== JSON.stringify(savedSnapshot.machines) ||
-               JSON.stringify(attendanceMap) !== JSON.stringify(savedSnapshot.attendanceMap);
-      }, [userRole, machines, attendanceMap, savedSnapshot]);
+        return (
+          JSON.stringify(machines) !== JSON.stringify(savedSnapshot.machines) ||
+          JSON.stringify(attendanceMap) !== JSON.stringify(savedSnapshot.attendanceMap)
+        );
+      }, [machines, attendanceMap, savedSnapshot]);
 
+      // 供非同步回呼讀取最新值的 Refs
+      const selectedDateRef = useRef(selectedDate);
+      const selectedShiftTimeRef = useRef(selectedShiftTime);
       const isDirtyRef = useRef(isDirty);
+
+      useEffect(() => { selectedDateRef.current = selectedDate; }, [selectedDate]);
+      useEffect(() => { selectedShiftTimeRef.current = selectedShiftTime; }, [selectedShiftTime]);
       useEffect(() => { isDirtyRef.current = isDirty; }, [isDirty]);
 
-      const selectedDateRef = useRef(selectedDate);
-      useEffect(() => { selectedDateRef.current = selectedDate; }, [selectedDate]);
-
-      const selectedShiftTimeRef = useRef(selectedShiftTime);
-      useEffect(() => { selectedShiftTimeRef.current = selectedShiftTime; }, [selectedShiftTime]);
-
+      // 即時時鐘更新
       useEffect(() => {
         const timer = setInterval(() => {
-          setCurrentTime(new Date().toLocaleString('zh-TW', { hour12: false }));
+          setCurrentTime(new Date().toLocaleTimeString('zh-TW', { hour12: false }));
         }, 1000);
         return () => clearInterval(timer);
       }, []);
 
-      useEffect(() => {
-        localStorage.setItem("mfg_board_machines_v9", JSON.stringify(machines));
-        localStorage.setItem("mfg_board_machine_types_v3", JSON.stringify(machineTypes));
-        localStorage.setItem("mfg_board_mstatus_opt_v4", JSON.stringify(mStatusOptions));
-        localStorage.setItem("mfg_board_matstatus_opt_v5", JSON.stringify(matStatusOptions));
-        localStorage.setItem("mfg_board_skill_groups_v4", JSON.stringify(skillGroups));
-        localStorage.setItem("mfg_board_attendance_v6", JSON.stringify(attendanceMap));
-        localStorage.setItem("mfg_board_schedules_map_v1", JSON.stringify(schedulesMap));
-        localStorage.setItem("mfg_board_maint_logs_v1", JSON.stringify(maintenanceLogs));
-        localStorage.setItem("mfg_board_maint_tags_v1", JSON.stringify(maintIssueTags));
-        localStorage.setItem("mfg_board_resigned_v1", JSON.stringify(resignedEmployees));
-      }, [machines, machineTypes, mStatusOptions, matStatusOptions, skillGroups, attendanceMap, schedulesMap, maintenanceLogs, maintIssueTags, resignedEmployees]);
-
-      useEffect(() => {
-        if (!selectedDate) return;
-        const [y, m, d] = selectedDate.split('-').map(Number);
-        const squads = ['S1', 'S2', 'S3', 'S4'];
-        const matchedSquad = squads.find(sq => getDefaultShift(sq, y, m, d) === selectedShiftTime);
-        if (matchedSquad && matchedSquad !== currentShift) {
-          setCurrentShift(matchedSquad);
-        }
-      }, [selectedDate, selectedShiftTime]);
-
+      // 查詢人員於選定日期的排班班別
       const getPersonScheduledShift = (squad, personName) => {
         const [y, m, d] = selectedDate.split('-').map(Number);
-        const key = `${squad}_shift_${y}_${m}_${personName}_${d}`;
-        if (scheduledShifts[key] !== undefined && scheduledShifts[key] !== null) {
-          return scheduledShifts[key];
+        const key1 = `${squad}_shift_${y}_${m}_${personName}_${d}`;
+        const key2 = `${squad}_shift_${y}_${String(m).padStart(2, '0')}_${personName}_${d}`;
+        return scheduledShifts[key1] || scheduledShifts[key2] || "";
+      };
+
+      // 彙整所有在職員工名單 (供離職管理選單使用)
+      const allEmployees = useMemo(() => {
+        const set = new Set([
+          ...(squadRosters.S1 || []),
+          ...(squadRosters.S2 || []),
+          ...(squadRosters.S3 || []),
+          ...(squadRosters.S4 || [])
+        ]);
+        return Array.from(set);
+      }, [squadRosters]);
+
+      // 輔助函式：取得目前本地日期時間字串 (YYYY-MM-DDTHH:mm)
+      const getCurrentDateTimeLocal = (baseDate = selectedDate) => {
+        const now = new Date();
+        const hh = String(now.getHours()).padStart(2, '0');
+        const mm = String(now.getMinutes()).padStart(2, '0');
+        return `${baseDate}T${hh}:${mm}`;
+      };
+
+      // 輔助函式：格式化顯示日期時間 (相容舊版 HH:mm 格式)
+      const formatMaintDateTime = (dtStr) => {
+        if (!dtStr) return "";
+        if (dtStr.includes("T")) {
+          return dtStr.replace("T", " ");
         }
-        return getDefaultShift(squad, y, m, d);
+        return dtStr;
       };
 
       const categorizedPersonnel = useMemo(() => {
@@ -1017,11 +1017,21 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
       const currentShiftKey = `${selectedDate}_${selectedShiftTime}`;
 
-      // 計算單筆維修分鐘數
+      // 計算單筆維修分鐘數 (支援完整日期時間 YYYY-MM-DDTHH:mm 與舊版 HH:mm)
       const getMaintDurationMinutes = (start, end) => {
         if (!start || !end) return 0;
-        const [sh, sm] = start.split(":").map(Number);
-        const [eh, em] = end.split(":").map(Number);
+        if (start.includes("T") && end.includes("T")) {
+          const sDate = new Date(start);
+          const eDate = new Date(end);
+          if (isNaN(sDate.getTime()) || isNaN(eDate.getTime())) return 0;
+          const diff = Math.floor((eDate.getTime() - sDate.getTime()) / 60000);
+          return diff > 0 ? diff : 0;
+        }
+        // 相容舊版純時間格式 HH:mm
+        const sTime = start.includes("T") ? start.split("T")[1] : start;
+        const eTime = end.includes("T") ? end.split("T")[1] : end;
+        const [sh, sm] = sTime.split(":").map(Number);
+        const [eh, em] = eTime.split(":").map(Number);
         if (isNaN(sh) || isNaN(sm) || isNaN(eh) || isNaN(em)) return 0;
         let diff = (eh * 60 + em) - (sh * 60 + sm);
         if (diff < 0) diff += 24 * 60; // 支援跨夜計算
@@ -1030,7 +1040,15 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
       const getMaintDuration = (start, end) => {
         const diff = getMaintDurationMinutes(start, end);
-        return diff > 0 ? `(${diff}分)` : "";
+        if (diff <= 0) return "";
+        if (diff >= 1440) {
+          const days = Math.floor(diff / 1440);
+          const remMins = diff % 1440;
+          const hours = Math.floor(remMins / 60);
+          const mins = remMins % 60;
+          return `(${days}天${hours}時${mins}分)`;
+        }
+        return `(${diff}分)`;
       };
 
       // 提取僅以 P 或 M 開頭的料況選項
@@ -1132,7 +1150,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             machineName: maintModal.machineName,
             shiftKey: currentShiftKey,
             issue: newMaintForm.issue.trim(),
-            startTime: newMaintForm.startTime || new Date().toTimeString().slice(0, 5),
+            startTime: newMaintForm.startTime || getCurrentDateTimeLocal(),
             endTime: newMaintForm.endTime,
             note: newMaintForm.note.trim(),
             matStatus: currentMat, // 保存建立維修紀錄時的機台料況
@@ -1159,7 +1177,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
         setMaintenanceLogs(updatedLogs);
         pushToSupabase({ maintenanceLogs: updatedLogs, machines: updatedMachines });
-        setNewMaintForm({ issue: "", startTime: new Date().toTimeString().slice(0, 5), endTime: "", note: "" });
+        setNewMaintForm({ issue: "", startTime: getCurrentDateTimeLocal(), endTime: "", note: "" });
         setEditingMaintId(null);
       };
 
@@ -1174,7 +1192,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             pushToSupabase({ maintenanceLogs: updated });
             if (editingMaintId === logId) {
               setEditingMaintId(null);
-              setNewMaintForm({ issue: "", startTime: new Date().toTimeString().slice(0, 5), endTime: "", note: "" });
+              setNewMaintForm({ issue: "", startTime: getCurrentDateTimeLocal(), endTime: "", note: "" });
             }
             showNotice("已刪除維修紀錄", "info");
           }
@@ -2592,7 +2610,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                                             setMaintModal({ open: true, machineId: machine.id, machineName: machine.name });
                                             setNewMaintForm({ 
                                               issue: "", 
-                                              startTime: new Date().toTimeString().slice(0, 5), 
+                                              startTime: getCurrentDateTimeLocal(), 
                                               endTime: "", 
                                               note: "" 
                                             });
@@ -2983,7 +3001,8 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                                 {log.issue}
                               </td>
                               <td className="p-2.5 font-mono text-[11px] text-slate-400 whitespace-nowrap">
-                                {log.startTime || '--:--'} ~ {log.endTime || '進行中'}
+                                <div>起: {formatMaintDateTime(log.startTime) || '--:--'}</div>
+                                <div>迄: {formatMaintDateTime(log.endTime) || '進行中'}</div>
                               </td>
                               <td className="p-2.5 font-mono text-slate-300 font-bold whitespace-nowrap">
                                 {durationStr || '-'}
@@ -3099,12 +3118,12 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                                     }`}>
                                       {isOngoing ? "⚠️ 維修處理中 (機況設備異常)" : "✓ 已修復完成"}
                                     </span>
-                                    <span className="font-bold text-slate-100 text-sm">{log.issue}</span>
+                                    <span className="font-bold text-slate-100">{log.issue}</span>
                                   </div>
-                                  <div className="text-[11px] text-slate-400 font-mono flex items-center gap-3">
+                                  <div className="text-[11px] text-slate-400 font-mono flex items-center flex-wrap gap-3">
                                     <span>
-                                      ⏱ 時間：{log.startTime || '--:--'} ~ {log.endTime || '進行中'}
-                                      {log.startTime && log.endTime ? getMaintDuration(log.startTime, log.endTime) : ''}
+                                      ⏱ 時間：{formatMaintDateTime(log.startTime) || '--:--'} ~ {formatMaintDateTime(log.endTime) || '進行中'}
+                                      {log.startTime && log.endTime ? ` ${getMaintDuration(log.startTime, log.endTime)}` : ''}
                                     </span>
                                     {log.note && <span className="text-slate-300">💬 備註：{log.note}</span>}
                                   </div>
@@ -3115,10 +3134,13 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                                     <button
                                       onClick={() => {
                                         setEditingMaintId(log.id);
+                                        const [lDate] = (log.shiftKey || selectedDate).split('_');
+                                        const normStart = log.startTime && !log.startTime.includes("T") ? `${lDate}T${log.startTime}` : (log.startTime || "");
+                                        const normEnd = log.endTime && !log.endTime.includes("T") ? `${lDate}T${log.endTime}` : (log.endTime || "");
                                         setNewMaintForm({
                                           issue: log.issue,
-                                          startTime: log.startTime || "",
-                                          endTime: log.endTime || "",
+                                          startTime: normStart,
+                                          endTime: normEnd,
                                           note: log.note || ""
                                         });
                                       }}
@@ -3154,7 +3176,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                             type="button"
                             onClick={() => {
                               setEditingMaintId(null);
-                              setNewMaintForm({ issue: "", startTime: new Date().toTimeString().slice(0, 5), endTime: "", note: "" });
+                              setNewMaintForm({ issue: "", startTime: getCurrentDateTimeLocal(), endTime: "", note: "" });
                             }}
                             className="text-[11px] text-slate-400 hover:text-slate-200 underline"
                           >
@@ -3236,21 +3258,21 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         />
                       </div>
 
-                      {/* Start & End Time Inputs */}
-                      <div className="grid grid-cols-2 gap-3">
+                      {/* Start & End DateTime Inputs */}
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                           <div className="flex items-center justify-between mb-1">
-                            <label className="text-[11px] font-semibold text-slate-400">2. 開始時間</label>
+                            <label className="text-[11px] font-semibold text-slate-400">2. 開始日期與時間</label>
                             <button
                               type="button"
-                              onClick={() => setNewMaintForm(prev => ({ ...prev, startTime: new Date().toTimeString().slice(0, 5) }))}
+                              onClick={() => setNewMaintForm(prev => ({ ...prev, startTime: getCurrentDateTimeLocal(getTodayStr()) }))}
                               className="text-[10px] text-blue-400 hover:underline"
                             >
                               帶入現在
                             </button>
                           </div>
                           <input
-                            type="time"
+                            type="datetime-local"
                             value={newMaintForm.startTime}
                             onChange={e => setNewMaintForm({ ...newMaintForm, startTime: e.target.value })}
                             className="w-full bg-slate-900 border border-slate-700 text-slate-100 text-xs px-2.5 py-1.5 rounded focus:outline-none font-mono"
@@ -3260,18 +3282,18 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         <div>
                           <div className="flex items-center justify-between mb-1">
                             <label className="text-[11px] font-semibold text-slate-400">
-                              3. 結束時間 <span className="text-amber-400 font-normal">(未填自動改機況為設備異常)</span>
+                              3. 結束日期與時間 <span className="text-amber-400 font-normal">(未填改設備異常)</span>
                             </label>
                             <button
                               type="button"
-                              onClick={() => setNewMaintForm(prev => ({ ...prev, endTime: new Date().toTimeString().slice(0, 5) }))}
+                              onClick={() => setNewMaintForm(prev => ({ ...prev, endTime: getCurrentDateTimeLocal(getTodayStr()) }))}
                               className="text-[10px] text-emerald-400 hover:underline"
                             >
                               帶入現在
                             </button>
                           </div>
                           <input
-                            type="time"
+                            type="datetime-local"
                             value={newMaintForm.endTime}
                             onChange={e => setNewMaintForm({ ...newMaintForm, endTime: e.target.value })}
                             className="w-full bg-slate-900 border border-slate-700 text-slate-100 text-xs px-2.5 py-1.5 rounded focus:outline-none font-mono"
