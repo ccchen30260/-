@@ -49,9 +49,6 @@
   <div id="root"></div>
 
   <script type="text/babel">
- // ============================================================
-        //  ★★★ 配置區域：請填入您的 Supabase 專案資訊 (winding(S1~S4))★★★
-        // ============================================================
     const DEFAULT_SUPABASE_URL = "https://uczyrbaqojhcetqaqzcw.supabase.co";
     const DEFAULT_SUPABASE_KEY = "sb_publishable_rj4tdbDeW0i95WiDEqlcOQ_5ysQR8If";
 
@@ -1327,6 +1324,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                 ...m,
                 operator: "",
                 backup: "",
+                backup2: "",
                 mStatus: nextMStatus,
                 matStatus: nextMatStatus
               };
@@ -1379,6 +1377,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           const newM = { ...m };
           if (newM.operator) currentAssigned.add(newM.operator);
           if (newM.backup) currentAssigned.add(newM.backup);
+          if (newM.backup2) currentAssigned.add(newM.backup2);
           return newM;
         });
 
@@ -1393,45 +1392,45 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
            
            const leadMachine = targetMs[0];
 
-           // ★ 條件 2：預設一個機台只安排一個人 (操作員)
-           if (!leadMachine.operator) {
-              let bestOp = null;
-              let bestScore = -1; // 初始化為 -1，讓沒有歷史紀錄(分數0)但具備資格的人也能被選上
-              for (const p of availablePool) {
-                if (currentAssigned.has(p)) continue;
-                if (!isQualified(p, leadMachine.name)) continue;
-                
-                let score = freqMap[leadMachine.name] && freqMap[leadMachine.name][p] ? freqMap[leadMachine.name][p] : 0;
-                if (score > bestScore) {
-                  bestScore = score;
-                  bestOp = p;
+           // ★ 條件 3：QC 及極片搬運最多可安排 3 人 (操作員 + 預備員1 + 預備員2)，其餘機台皆不再排預備員
+           if (leadMachine.name === "QC" || leadMachine.name === "極片搬運") {
+              if (!leadMachine.backup) {
+                let bestBk = null;
+                let bestScore = -1;
+                for (const p of availablePool) {
+                  if (currentAssigned.has(p)) continue;
+                  if (!isQualified(p, leadMachine.name)) continue;
+                  
+                  let score = freqMap[leadMachine.name] && freqMap[leadMachine.name][p] ? freqMap[leadMachine.name][p] : 0;
+                  if (score > bestScore) {
+                    bestScore = score;
+                    bestBk = p;
+                  }
+                }
+                if (bestBk) {
+                  targetMs.forEach(m => m.backup = bestBk);
+                  currentAssigned.add(bestBk);
+                  assignCount++;
                 }
               }
-              if (bestOp) {
-                targetMs.forEach(m => m.operator = bestOp);
-                currentAssigned.add(bestOp);
-                assignCount++;
-              }
-           }
-
-           // ★ 條件 3：除了 QC 固定至少 2 人外，其餘機台皆不再排預備員
-           if (leadMachine.name === "QC" && !leadMachine.backup) {
-              let bestBk = null;
-              let bestScore = -1;
-              for (const p of availablePool) {
-                if (currentAssigned.has(p)) continue;
-                if (!isQualified(p, leadMachine.name)) continue;
-                
-                let score = freqMap[leadMachine.name] && freqMap[leadMachine.name][p] ? freqMap[leadMachine.name][p] : 0;
-                if (score > bestScore) {
-                  bestScore = score;
-                  bestBk = p;
+              if (!leadMachine.backup2) {
+                let bestBk2 = null;
+                let bestScore2 = -1;
+                for (const p of availablePool) {
+                  if (currentAssigned.has(p)) continue;
+                  if (!isQualified(p, leadMachine.name)) continue;
+                  
+                  let score = freqMap[leadMachine.name] && freqMap[leadMachine.name][p] ? freqMap[leadMachine.name][p] : 0;
+                  if (score > bestScore2) {
+                    bestScore2 = score;
+                    bestBk2 = p;
+                  }
                 }
-              }
-              if (bestBk) {
-                targetMs.forEach(m => m.backup = bestBk);
-                currentAssigned.add(bestBk);
-                assignCount++;
+                if (bestBk2) {
+                  targetMs.forEach(m => m.backup2 = bestBk2);
+                  currentAssigned.add(bestBk2);
+                  assignCount++;
+                }
               }
            }
         };
@@ -1461,6 +1460,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         machines.forEach(m => {
           if (m.operator) map[m.operator] = { machineId: m.id, machineName: m.name, role: "操作員", type: m.type };
           if (m.backup) map[m.backup] = { machineId: m.id, machineName: m.name, role: "預備員", type: m.type };
+          if (m.backup2) map[m.backup2] = { machineId: m.id, machineName: m.name, role: "預備員2", type: m.type };
         });
         return map;
       }, [machines]);
@@ -1476,6 +1476,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             let updated = { ...m };
             if (updated.operator === name) updated.operator = "";
             if (updated.backup === name) updated.backup = "";
+            if (updated.backup2 === name) updated.backup2 = "";
             return updated;
           });
           setMachines(updatedMachines);
@@ -1499,6 +1500,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           let updated = { ...m };
           if (currentDutyPool.includes(updated.operator)) updated.operator = "";
           if (currentDutyPool.includes(updated.backup)) updated.backup = "";
+          if (currentDutyPool.includes(updated.backup2)) updated.backup2 = "";
           return updated;
         });
         setMachines(updatedMachines);
@@ -1520,6 +1522,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           let updated = { ...m };
           if (currentSupportPool.includes(updated.operator)) updated.operator = "";
           if (currentSupportPool.includes(updated.backup)) updated.backup = "";
+          if (currentSupportPool.includes(updated.backup2)) updated.backup2 = "";
           return updated;
         });
         setMachines(updatedMachines);
@@ -1632,6 +1635,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           let item = { ...m };
           if (item.operator === personName) item.operator = "";
           if (item.backup === personName) item.backup = "";
+          if (item.backup2 === personName) item.backup2 = "";
 
           if (targetNames.includes(item.name)) {
             item[role] = personName;
@@ -1768,8 +1772,8 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           .map(i => i.name);
 
         const assignedList = machines
-          .filter(m => m.operator || m.backup)
-          .map(m => ` • ${m.name} [${m.type || '通用'}]: 操作員 ${m.operator || '無'} | 預備員 ${m.backup || '無'} | 機況: ${m.mStatus}${m.matStatus ? ` | 料況: ${m.matStatus}` : ''}`);
+          .filter(m => m.operator || m.backup || m.backup2)
+          .map(m => ` • ${m.name} [${m.type || '通用'}]: 操作員 ${m.operator || '無'} | 預備員 ${[m.backup, m.backup2].filter(Boolean).join('、') || '無'} | 機況: ${m.mStatus}${m.matStatus ? ` | 料況: ${m.matStatus}` : ''}`);
 
         return `【製造現場排班概況與動態報告】
 📅 日期與班別: ${selectedDate} ${selectedShiftTime}班 (${categorizedPersonnel.dutySquad}當班)
@@ -2703,6 +2707,38 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                                           {userRole === 'admin' ? `+ ${groupSpan > 1 ? '組別預備員' : '預備員'}` : '無'}
                                         </div>
                                       )}
+                                      {(machine.name === "QC" || machine.name === "極片搬運") && (
+                                        <div
+                                          className="mt-1"
+                                          onClick={e => {
+                                            e.stopPropagation();
+                                            if (userRole === 'admin') {
+                                              setAssignModal({ open: true, machineId: machine.id, role: "backup2" });
+                                            }
+                                          }}
+                                        >
+                                          {machine.backup2 ? (
+                                            <div className="bg-slate-800 border border-purple-500/50 text-purple-200 px-1.5 py-0.5 rounded flex items-center justify-between group shadow">
+                                              <span className="font-medium flex items-center text-[11px]">
+                                                <IconUser /> {machine.backup2}
+                                              </span>
+                                              {userRole === 'admin' && (
+                                                <button 
+                                                  onClick={e => handleRemovePersonnel(machine.id, "backup2", e)}
+                                                  className="text-purple-300 hover:text-white ml-1 opacity-70 group-hover:opacity-100 font-bold text-xs"
+                                                  title="移除指派"
+                                                >
+                                                  ✕
+                                                </button>
+                                              )}
+                                            </div>
+                                          ) : (
+                                            <div className={`border border-dashed border-slate-800 text-slate-500 py-0.5 px-1 rounded text-center text-[10px] font-medium ${userRole === 'admin' ? 'hover:border-purple-500' : ''}`}>
+                                              {userRole === 'admin' ? '+ 第3人' : ''}
+                                            </div>
+                                          )}
+                                        </div>
+                                      )}
                                     </td>
                                   )}
 
@@ -3473,7 +3509,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                       <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                         <div>
                           <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                            👤 快速指派{assignModal.role === "operator" ? "【操作員】" : "【預備員】"}
+                            👤 快速指派{assignModal.role === "operator" ? "【操作員】" : assignModal.role === "backup2" ? "【預備員2 (第3人)】" : "【預備員】"}
                           </h3>
                           <p className="text-[11px] text-slate-400 mt-0.5">
                             機台：<span className="text-blue-300 font-bold">{targetM ? targetM.name : ''}</span>
