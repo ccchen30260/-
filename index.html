@@ -959,7 +959,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           setAttendanceMap(freshAttendance);
           setSavedSnapshot({ machines: inheritedMachines, attendanceMap: freshAttendance });
         }
-      }, [selectedDate, selectedShiftTime, scheduledShifts, categorizedPersonnel, schedulesMap]);
+      }, [selectedDate, selectedShiftTime, scheduledShifts, categorizedPersonnel]);
 
       const pushToSupabase = async (updatedFields = {}, options = {}) => {
         if (!supabaseRef.current) return;
@@ -1537,7 +1537,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         setConfirmDialog({
           open: true,
           title: "重置看板確認",
-          message: "確定要重置看板嗎？所有機台的「操作員」與「預備員」將清空，並且「機況」與「料況」將自動往前同步為最近一筆已儲存看板的班別資料。",
+          message: "確定要重置看板嗎？所有機台的「操作員」與「預備員」將清空，「機況」與「料況」將同步為最近一筆已儲存看板的班別資料，重置後您可自由修改調整再按「儲存看板」。",
           onConfirm: () => {
             const prevSaved = findLatestSavedMachines(selectedDate, selectedShiftTime, schedulesMap);
             const prevMachines = prevSaved ? prevSaved.machines : null;
@@ -1564,13 +1564,26 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
               };
             });
             
+            // 清除當班正式已存檔標記，讓管理員可自由編輯後再按「儲存看板」
+            const shiftKey = `${selectedDate}_${selectedShiftTime}`;
+            if (schedulesMap[shiftKey]) {
+              const nextMap = {
+                ...schedulesMap,
+                [shiftKey]: {
+                  ...schedulesMap[shiftKey],
+                  explicitlySaved: false
+                }
+              };
+              setSchedulesMap(nextMap);
+              localStorage.setItem("mfg_board_schedules_map_v1", JSON.stringify(nextMap));
+            }
+
             setMachines(updated);
-            pushToSupabase({ machines: updated });
             showNotice(
               prevSaved
-                ? `看板已重置！人員已清空，機況與料況已同步自 [${prevSaved.label}]。`
-                : "看板已重置！人員配置已清空。",
-              "success"
+                ? `看板已重置（機況與料況已帶入 [${prevSaved.label}]），請自由調整後按「💾 儲存看板」。`
+                : "看板已重置，請自由調整後按「💾 儲存看板」。",
+              "info"
             );
           }
         });
