@@ -325,12 +325,67 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
     };
 
     const getOffsetDateStr = (baseDateStr, offsetDays) => {
-      const d = new Date(baseDateStr);
-      d.setDate(d.getDate() + offsetDays);
-      const year = d.getFullYear();
-      const month = String(d.getMonth() + 1).padStart(2, '0');
-      const day = String(d.getDate()).padStart(2, '0');
+      const [y, m, d] = baseDateStr.split('-').map(Number);
+      const target = new Date(y, m - 1, d + offsetDays);
+      const year = target.getFullYear();
+      const month = String(target.getMonth() + 1).padStart(2, '0');
+      const day = String(target.getDate()).padStart(2, '0');
       return `${year}-${month}-${day}`;
+    };
+
+    // 往前尋找最近一筆有按「儲存看板」的班別資料 (支援跨日追溯，例如 12/16 日班 -> 12/15 夜班 -> 12/15 日班 ...)
+    const findLatestSavedMachines = (targetDate, targetShiftTime, mapData) => {
+      if (!mapData || Object.keys(mapData).length === 0) return null;
+      let curDate = targetDate;
+      let curShift = targetShiftTime;
+
+      // 輔助判斷：該筆紀錄是否為有效按下「儲存看板」的存檔 (相容舊版無 explicitlySaved 標記但有資料之紀錄)
+      const isExplicitlySavedRecord = (rec) => {
+        if (!rec || !Array.isArray(rec.machines) || rec.machines.length === 0) return false;
+        if (rec.explicitlySaved === false) return false;
+        return true;
+      };
+
+      // 最多往前追溯 180 個班別 (約 90 天，完整涵蓋跨日、跨週與跨月)
+      for (let i = 0; i < 180; i++) {
+        if (curShift === "夜") {
+          curShift = "日";
+        } else {
+          curShift = "夜";
+          curDate = getOffsetDateStr(curDate, -1);
+        }
+        const key = `${curDate}_${curShift}`;
+        if (isExplicitlySavedRecord(mapData[key])) {
+          return {
+            key,
+            label: `${curDate} ${curShift}班`,
+            machines: mapData[key].machines
+          };
+        }
+      }
+
+      // 若往前 180 班內無資料，退而求其次找所有已按「儲存看板」紀錄中時間最接近且早於目標班別的一筆
+      const targetOrder = `${targetDate}_${targetShiftTime === "日" ? "0" : "1"}`;
+      const earlierKeys = Object.keys(mapData)
+        .filter(k => {
+          const [d, s] = k.split('_');
+          if (!d || !s) return false;
+          const ord = `${d}_${s === "日" ? "0" : "1"}`;
+          return ord < targetOrder && isExplicitlySavedRecord(mapData[k]);
+        })
+        .sort();
+
+      if (earlierKeys.length > 0) {
+        const latestKey = earlierKeys[earlierKeys.length - 1];
+        const [d, s] = latestKey.split('_');
+        return {
+          key: latestKey,
+          label: `${d} ${s}班`,
+          machines: mapData[latestKey].machines
+        };
+      }
+
+      return null;
     };
 
     function App() {
@@ -486,6 +541,33 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       const [maintQueryMachine, setMaintQueryMachine] = useState("ALL");
       const [maintQueryMatStatus, setMaintQueryMatStatus] = useState("ALL");
       const [maintQueryKeyword, setMaintQueryKeyword] = useState("");
+      // 生產計畫 State (依型號與每日KPCS數量安排，每週週日至週六呈現)
+      const [productionPlans, setProductionPlans] = useState(() => {
+        const saved = localStorage.getItem("mfg_board_prod_plans_v2");
+        if (saved) return JSON.parse(saved);
+        return [
+          { id: "pm-1", model: "P50B", dailyQty: {} },
+          { id: "pm-2", model: "P45B", dailyQty: {} },
+          { id: "pm-3", model: "P28A", dailyQty: {} },
+          { id: "pm-4", model: "P26A", dailyQty: {} },
+          { id: "pm-5", model: "P22S", dailyQty: {} },
+          { id: "pm-6", model: "M35A", dailyQty: {} }
+        ];
+      });
+      const [showProdPlanModal, setShowProdPlanModal] = useState(false);
+      const [prodPlanWeekStart, setProdPlanWeekStart] = useState(() => {
+        const d = new Date();
+        const day = d.getDay(); // 0 = 週日
+        const sunday = new Date(d.getFullYear(), d.getMonth(), d.getDate() - day);
+        const year = sunday.getFullYear();
+        const month = String(sunday.getMonth() + 1).padStart(2, '0');
+        const date = String(sunday.getDate()).padStart(2, '0');
+        return `${year}-${month}-${date}`;
+      });
+      const [newPlanModelInput, setNewPlanModelInput] = useState("");
+      const [editingPlanModelId, setEditingPlanModelId] = useState(null);
+      const [editingPlanModelName, setEditingPlanModelName] = useState("");
+      const [draggedPlanModelId, setDraggedPlanModelId] = useState(null);
 
       // 判斷是否有未同步變更
       const isDirty = useMemo(() => {
@@ -590,20 +672,18 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           const itemObj = categorizedPersonnel.duty.find(i => i.name === personName);
           if (!itemObj) return false;
           const sVal = itemObj.schedShift;
-          // 當班人員只要排班不是 "日" 且不是 "夜"，即代表請假/非出勤，預設不勾選
           return (sVal === '日' || sVal === '夜');
         } else {
           const itemObj = categorizedPersonnel.support.find(i => i.name === personName);
           if (!itemObj) return false;
           const sVal = itemObj.schedShift;
-          // 支援人員：沒有 "G" 代表沒加班，預設不打勾 (false)
           if (sVal !== 'G') {
             return false;
           }
           if (attendanceMap[personName] !== undefined) {
             return !!attendanceMap[personName];
           }
-          return true; // 具備 G 加班班別預設勾選出勤
+          return true;
         }
       };
 
@@ -667,6 +747,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                 if (cloudState.maintenanceLogs) setMaintenanceLogs(cloudState.maintenanceLogs);
                 if (cloudState.maintIssueTags) setMaintIssueTags(cloudState.maintIssueTags);
                 if (cloudState.resignedEmployees) setResignedEmployees(cloudState.resignedEmployees);
+                if (cloudState.productionPlans) setProductionPlans(cloudState.productionPlans);
                 if (cloudState.adminPassword) {
                   setAdminPassword(cloudState.adminPassword);
                   localStorage.setItem("mfg_board_admin_pw_v3", cloudState.adminPassword);
@@ -674,10 +755,26 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
                 const shiftKey = `${selectedDateRef.current}_${selectedShiftTimeRef.current}`;
                 const shiftData = cloudState.schedulesMap && cloudState.schedulesMap[shiftKey];
-                if (shiftData) {
+                if (shiftData && shiftData.explicitlySaved !== false) {
                   setMachines(shiftData.machines || DEFAULT_MACHINES);
                   setAttendanceMap(shiftData.attendanceMap || {});
                   setSavedSnapshot(JSON.parse(JSON.stringify(shiftData)));
+                } else if (cloudState.schedulesMap) {
+                  // 跨日重新開啟網頁時，若今日當班尚未按儲存看板，自動往前找最近一筆已儲存的班別載入機況與料況
+                  const prevSaved = findLatestSavedMachines(selectedDateRef.current, selectedShiftTimeRef.current, cloudState.schedulesMap);
+                  if (prevSaved && prevSaved.machines) {
+                    setMachines(prev => prev.map(m => {
+                      const prevM = prevSaved.machines.find(pm => pm.id === m.id || pm.name === m.name);
+                      return {
+                        ...m,
+                        operator: "",
+                        backup: "",
+                        backup2: "",
+                        mStatus: prevM ? (prevM.mStatus || "正常運轉") : m.mStatus,
+                        matStatus: prevM ? (prevM.matStatus || "") : m.matStatus
+                      };
+                    }));
+                  }
                 }
               }
               setSupabaseConnected(true);
@@ -705,6 +802,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                     if (remote.matStatusOptions) setMatStatusOptions(remote.matStatusOptions);
                     if (remote.maintenanceLogs) setMaintenanceLogs(remote.maintenanceLogs);
                     if (remote.resignedEmployees) setResignedEmployees(remote.resignedEmployees);
+                    if (remote.productionPlans) setProductionPlans(remote.productionPlans);
                     if (remote.adminPassword && remote.adminPassword !== adminPassword) {
                       setAdminPassword(remote.adminPassword);
                       localStorage.setItem("mfg_board_admin_pw_v3", remote.adminPassword);
@@ -747,6 +845,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                 if (remote.matStatusOptions) setMatStatusOptions(remote.matStatusOptions);
                 if (remote.maintenanceLogs) setMaintenanceLogs(remote.maintenanceLogs);
                 if (remote.resignedEmployees) setResignedEmployees(remote.resignedEmployees);
+                if (remote.productionPlans) setProductionPlans(remote.productionPlans);
                 if (remote.adminPassword && remote.adminPassword !== adminPassword) {
                   setAdminPassword(remote.adminPassword);
                   localStorage.setItem("mfg_board_admin_pw_v3", remote.adminPassword);
@@ -805,22 +904,20 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       useEffect(() => {
         const shiftKey = `${selectedDate}_${selectedShiftTime}`;
         const existingSnap = schedulesMap[shiftKey];
+        const hasExplicitSave = existingSnap && existingSnap.explicitlySaved !== false;
 
         const freshAttendance = {};
         categorizedPersonnel.duty.forEach(item => {
           const sVal = item.schedShift;
-          // 當班人員：非 "日" 且非 "夜" 者代表請假，預設不勾選 (false)
           freshAttendance[item.name] = (sVal === '日' || sVal === '夜');
         });
 
         categorizedPersonnel.support.forEach(item => {
           const sVal = item.schedShift;
-          // 支援人員：沒有 "G" 代表沒加班，預設不打勾 (false)
           freshAttendance[item.name] = (sVal === 'G');
         });
 
-        if (existingSnap && existingSnap.attendanceMap && Object.keys(existingSnap.attendanceMap).length > 0) {
-          // 校正既有資料：若支援人員未排 G 加班，強制設為 false
+        if (hasExplicitSave && existingSnap.attendanceMap && Object.keys(existingSnap.attendanceMap).length > 0) {
           const cleanedAttendance = { ...existingSnap.attendanceMap };
           categorizedPersonnel.support.forEach(item => {
             if (item.schedShift !== 'G') {
@@ -831,24 +928,57 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           if (existingSnap.machines) setMachines(existingSnap.machines);
           setSavedSnapshot(JSON.parse(JSON.stringify({ ...existingSnap, attendanceMap: cleanedAttendance })));
         } else {
+          // 該班別（包含跨日後的新日期班別）尚未按「儲存看板」：
+          // 往前追溯尋找最近一筆有按「儲存看板」的班別，繼承其機況與料況，並清空人員指派
+          const prevSaved = findLatestSavedMachines(selectedDate, selectedShiftTime, schedulesMap);
+          let inheritedMachines = machines;
+
+          if (prevSaved && prevSaved.machines) {
+            inheritedMachines = machines.map(m => {
+              const prevM = prevSaved.machines.find(pm => pm.id === m.id || pm.name === m.name);
+              return {
+                ...m,
+                operator: "",
+                backup: "",
+                backup2: "",
+                mStatus: prevM ? (prevM.mStatus || "正常運轉") : m.mStatus,
+                matStatus: prevM ? (prevM.matStatus || "") : m.matStatus
+              };
+            });
+            setMachines(inheritedMachines);
+          } else {
+            inheritedMachines = machines.map(m => ({
+              ...m,
+              operator: "",
+              backup: "",
+              backup2: ""
+            }));
+            setMachines(inheritedMachines);
+          }
+
           setAttendanceMap(freshAttendance);
-          setSavedSnapshot({ machines, attendanceMap: freshAttendance });
+          setSavedSnapshot({ machines: inheritedMachines, attendanceMap: freshAttendance });
         }
-      }, [selectedDate, selectedShiftTime, scheduledShifts, categorizedPersonnel]);
+      }, [selectedDate, selectedShiftTime, scheduledShifts, categorizedPersonnel, schedulesMap]);
 
       const pushToSupabase = async (updatedFields = {}, options = {}) => {
         if (!supabaseRef.current) return;
-        const { silent = true } = options;
+        const { silent = true, explicitSave = false } = options;
         try {
           const effectiveMachines = updatedFields.machines !== undefined ? updatedFields.machines : machines;
           const effectiveAttendance = updatedFields.attendanceMap !== undefined ? updatedFields.attendanceMap : attendanceMap;
           const effectiveShift = updatedFields.currentShift !== undefined ? updatedFields.currentShift : currentShift;
 
           const shiftKey = `${selectedDate}_${selectedShiftTime}`;
+          const prevSavedFlag = schedulesMap[shiftKey] ? schedulesMap[shiftKey].explicitlySaved : false;
+          const isNowExplicitlySaved = explicitSave ? true : Boolean(prevSavedFlag);
+
           const currentShiftSnap = {
             machines: effectiveMachines,
             attendanceMap: effectiveAttendance,
-            currentShift: effectiveShift
+            currentShift: effectiveShift,
+            explicitlySaved: isNowExplicitlySaved,
+            savedAt: new Date().toISOString()
           };
 
           const newSchedulesMap = {
@@ -870,6 +1000,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             maintIssueTags,
             adminPassword,
             resignedEmployees,
+            productionPlans,
             ...updatedFields,
             schedulesMap: newSchedulesMap
           };
@@ -882,6 +1013,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
           if (error) throw error;
           setSchedulesMap(newSchedulesMap);
+          localStorage.setItem("mfg_board_schedules_map_v1", JSON.stringify(newSchedulesMap));
           setSavedSnapshot({ machines: effectiveMachines, attendanceMap: effectiveAttendance });
           setSupabaseConnected(true);
           setSupabaseErrorMsg("");
@@ -897,7 +1029,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       };
 
       const handleSaveBoard = () => {
-        pushToSupabase({}, { silent: false });
+        pushToSupabase({}, { silent: false, explicitSave: true });
       };
 
       const performShiftChange = (targetDate, targetShiftTime) => {
@@ -921,7 +1053,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       const handleConfirmUnsavedPrompt = async (shouldSave) => {
         setShowUnsavedPrompt(false);
         if (shouldSave) {
-          await pushToSupabase({}, { silent: false });
+          await pushToSupabase({}, { silent: false, explicitSave: true });
         }
 
         if (pendingAction) {
@@ -1014,7 +1146,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
       const currentShiftKey = `${selectedDate}_${selectedShiftTime}`;
 
-      // 計算單筆維修分鐘數 (支援完整日期時間 YYYY-MM-DDTHH:mm 與舊版 HH:mm)
       const getMaintDurationMinutes = (start, end) => {
         if (!start || !end) return 0;
         if (start.includes("T") && end.includes("T")) {
@@ -1024,14 +1155,13 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           const diff = Math.floor((eDate.getTime() - sDate.getTime()) / 60000);
           return diff > 0 ? diff : 0;
         }
-        // 相容舊版純時間格式 HH:mm
         const sTime = start.includes("T") ? start.split("T")[1] : start;
         const eTime = end.includes("T") ? end.split("T")[1] : end;
         const [sh, sm] = sTime.split(":").map(Number);
         const [eh, em] = eTime.split(":").map(Number);
         if (isNaN(sh) || isNaN(sm) || isNaN(eh) || isNaN(em)) return 0;
         let diff = (eh * 60 + em) - (sh * 60 + sm);
-        if (diff < 0) diff += 24 * 60; // 支援跨夜計算
+        if (diff < 0) diff += 24 * 60;
         return diff;
       };
 
@@ -1048,7 +1178,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         return `(${diff}分)`;
       };
 
-      // 提取僅以 P 或 M 開頭的料況選項
       const pmMatStatusOptions = useMemo(() => {
         const set = new Set();
         matStatusOptions.forEach(o => {
@@ -1069,11 +1198,132 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         return Array.from(set);
       }, [matStatusOptions, machines, maintenanceLogs]);
 
+      // 每週生產計畫日曆 (週日 ~ 週六 7天)
+      const prodPlanWeekDays = useMemo(() => {
+        const weekNames = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"];
+        const [y, m, d] = prodPlanWeekStart.split('-').map(Number);
+        const base = new Date(y, m - 1, d);
+        return Array.from({ length: 7 }, (_, i) => {
+          const cur = new Date(base.getFullYear(), base.getMonth(), base.getDate() + i);
+          const dateStr = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, '0')}-${String(cur.getDate()).padStart(2, '0')}`;
+          const mdStr = `${cur.getMonth() + 1}/${cur.getDate()}`;
+          return {
+            dateStr,
+            mdStr,
+            weekName: weekNames[cur.getDay()],
+            isToday: dateStr === todayStr
+          };
+        });
+      }, [prodPlanWeekStart, todayStr]);
+
+      const saveProductionPlansList = (updatedList) => {
+        setProductionPlans(updatedList);
+        localStorage.setItem("mfg_board_prod_plans_v2", JSON.stringify(updatedList));
+        pushToSupabase({ productionPlans: updatedList });
+      };
+
+      const handleUpdateProdPlanCell = (modelId, dateStr, val) => {
+        const cleanVal = val.replace(/[^0-9.]/g, '');
+        const updated = productionPlans.map(p => {
+          if (p.id !== modelId) return p;
+          return {
+            ...p,
+            dailyQty: {
+              ...(p.dailyQty || {}),
+              [dateStr]: cleanVal
+            }
+          };
+        });
+        saveProductionPlansList(updated);
+      };
+
+      const handleAddProdPlanModel = (e) => {
+        e.preventDefault();
+        const name = newPlanModelInput.trim().toUpperCase();
+        if (!name) return;
+        if (productionPlans.some(p => p.model.toUpperCase() === name)) {
+          showNotice(`型號 [${name}] 已在計畫表中！`, "error");
+          return;
+        }
+        const newRow = {
+          id: "pm-" + Date.now(),
+          model: name,
+          dailyQty: {}
+        };
+        const updated = [...productionPlans, newRow];
+        saveProductionPlansList(updated);
+        setNewPlanModelInput("");
+        showNotice(`已新增型號 [${name}]`, "success");
+      };
+
+      const handleRenameProdPlanModel = (modelId) => {
+        const name = editingPlanModelName.trim().toUpperCase();
+        if (!name) return;
+        const updated = productionPlans.map(p => p.id === modelId ? { ...p, model: name } : p);
+        saveProductionPlansList(updated);
+        setEditingPlanModelId(null);
+        setEditingPlanModelName("");
+        showNotice("已更新型號名稱", "success");
+      };
+
+      const moveProdPlanModelByOffset = (modelId, offset) => {
+        const idx = productionPlans.findIndex(p => p.id === modelId);
+        if (idx < 0) return;
+        const targetIdx = idx + offset;
+        if (targetIdx < 0 || targetIdx >= productionPlans.length) return;
+        const updated = [...productionPlans];
+        const [moved] = updated.splice(idx, 1);
+        updated.splice(targetIdx, 0, moved);
+        saveProductionPlansList(updated);
+      };
+
+      const moveProdPlanModelToPosition = (fromId, toId) => {
+        if (!fromId || !toId || fromId === toId) return;
+        const fromIdx = productionPlans.findIndex(p => p.id === fromId);
+        const toIdx = productionPlans.findIndex(p => p.id === toId);
+        if (fromIdx < 0 || toIdx < 0) return;
+        const updated = [...productionPlans];
+        const [moved] = updated.splice(fromIdx, 1);
+        updated.splice(toIdx, 0, moved);
+        saveProductionPlansList(updated);
+        showNotice(`已調整型號 [${moved.model}] 的排列順序`, "info");
+      };
+
+      const handleDeleteProdPlanModel = (modelId, modelName) => {
+        setConfirmDialog({
+          open: true,
+          title: "刪除計畫型號",
+          message: `確定要從生產計畫中刪除型號 [${modelName}] 嗎？`,
+          onConfirm: () => {
+            const updated = productionPlans.filter(p => p.id !== modelId);
+            saveProductionPlansList(updated);
+            showNotice(`已刪除型號 [${modelName}]`, "info");
+          }
+        });
+      };
+
+      const shiftProdPlanWeek = (offsetWeeks) => {
+        const [y, m, d] = prodPlanWeekStart.split('-').map(Number);
+        const target = new Date(y, m - 1, d + offsetWeeks * 7);
+        const year = target.getFullYear();
+        const month = String(target.getMonth() + 1).padStart(2, '0');
+        const date = String(target.getDate()).padStart(2, '0');
+        setProdPlanWeekStart(`${year}-${month}-${date}`);
+      };
+
+      const jumpToCurrentWeekPlan = () => {
+        const d = new Date();
+        const sunday = new Date(d.getFullYear(), d.getMonth(), d.getDate() - d.getDay());
+        const year = sunday.getFullYear();
+        const month = String(sunday.getMonth() + 1).padStart(2, '0');
+        const date = String(sunday.getDate()).padStart(2, '0');
+        setProdPlanWeekStart(`${year}-${month}-${date}`);
+      };
+
       // 跨班/跨機台維修記錄篩選計算
       const queriedMaintLogs = useMemo(() => {
         return maintenanceLogs.filter(log => {
           if (!log.shiftKey) return false;
-          // 自動排除非機台項目 (領班、QC 等)
           if (EXCLUDED_QUERY_STATIONS.includes(log.machineName)) return false;
 
           const [lDate, lShift] = log.shiftKey.split('_');
@@ -1082,16 +1332,13 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           if (maintQueryShift !== "ALL" && lShift !== maintQueryShift) return false;
           if (maintQueryMachine !== "ALL" && log.machineName !== maintQueryMachine) return false;
 
-          // 料況比對：優先取紀錄中的料況，若無則從當前機台補抓
           const targetM = machines.find(m => m.name === log.machineName);
           const logMat = (log.matStatus || (targetM ? targetM.matStatus : "") || "").trim();
 
-          // P/M 料況選單篩選
           if (maintQueryMatStatus !== "ALL" && logMat !== maintQueryMatStatus) {
             return false;
           }
 
-          // 關鍵字搜尋 (包含料號、原因、備註與機台名稱)
           if (maintQueryKeyword.trim()) {
             const q = maintQueryKeyword.trim().toLowerCase();
             const matchIssue = log.issue && log.issue.toLowerCase().includes(q);
@@ -1105,7 +1352,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         });
       }, [maintenanceLogs, maintQueryDate, maintQueryShift, maintQueryMachine, maintQueryMatStatus, maintQueryKeyword, machines]);
 
-      // 計算查詢結果的總維修分鐘數與時數顯示
       const totalQueryMaintMinutes = useMemo(() => {
         return queriedMaintLogs.reduce((sum, log) => {
           return sum + getMaintDurationMinutes(log.startTime, log.endTime);
@@ -1150,7 +1396,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             startTime: newMaintForm.startTime || getCurrentDateTimeLocal(),
             endTime: newMaintForm.endTime,
             note: newMaintForm.note.trim(),
-            matStatus: currentMat, // 保存建立維修紀錄時的機台料況
+            matStatus: currentMat,
             createdAt: new Date().toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' })
           };
           updatedLogs = [newLog, ...maintenanceLogs];
@@ -1291,27 +1537,15 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         setConfirmDialog({
           open: true,
           title: "重置看板確認",
-          message: "確定要重置看板嗎？所有機台的「操作員」與「預備員」將清空，並且「機況」與「料況」將自動同步為上一班的紀錄。",
+          message: "確定要重置看板嗎？所有機台的「操作員」與「預備員」將清空，並且「機況」與「料況」將自動往前同步為最近一筆已儲存看板的班別資料。",
           onConfirm: () => {
-            // 自動計算上一班的日期與班別
-            let prevDateStr = selectedDate;
-            let prevShiftTime = "夜";
-            if (selectedShiftTime === "日") {
-               prevShiftTime = "夜";
-               prevDateStr = getOffsetDateStr(selectedDate, -1);
-            } else {
-               prevShiftTime = "日";
-            }
-            
-            const prevShiftKey = `${prevDateStr}_${prevShiftTime}`;
-            const prevShiftData = schedulesMap[prevShiftKey];
-            const prevMachines = prevShiftData ? prevShiftData.machines : null;
+            const prevSaved = findLatestSavedMachines(selectedDate, selectedShiftTime, schedulesMap);
+            const prevMachines = prevSaved ? prevSaved.machines : null;
 
             const updated = machines.map(m => {
               let nextMStatus = m.mStatus;
               let nextMatStatus = m.matStatus;
               
-              // 若有上一班的紀錄，則讀取上一班的機況與料況
               if (prevMachines) {
                 const prevM = prevMachines.find(pm => pm.id === m.id || pm.name === m.name);
                 if (prevM) {
@@ -1332,7 +1566,12 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             
             setMachines(updated);
             pushToSupabase({ machines: updated });
-            showNotice("看板已重置！人員配置已清空，機況與料況已同步至上一班。", "success");
+            showNotice(
+              prevSaved
+                ? `看板已重置！人員已清空，機況與料況已同步自 [${prevSaved.label}]。`
+                : "看板已重置！人員配置已清空。",
+              "success"
+            );
           }
         });
       };
@@ -1347,7 +1586,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           return;
         }
 
-        // 1. 基於歷史排班數據精準計算每個人在各機台的經驗值(出勤頻率)
         const freqMap = {};
         Object.values(schedulesMap).forEach(shiftRecord => {
           if (shiftRecord && shiftRecord.machines) {
@@ -1387,12 +1625,10 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
            const targetMs = nextMachines.filter(m => machineNames.includes(m.name));
            if (targetMs.length === 0) return;
            
-           // ★ 條件 1：只有機台或群組中至少有一台是「正常運轉」，才需要安排人員
            if (!targetMs.some(m => m.mStatus === "正常運轉")) return;
            
            const leadMachine = targetMs[0];
 
-           // ★ 條件 3：QC 及極片搬運最多可安排 3 人 (操作員 + 預備員1 + 預備員2)，其餘機台皆不再排預備員
            if (leadMachine.name === "QC" || leadMachine.name === "極片搬運") {
               if (!leadMachine.backup) {
                 let bestBk = null;
@@ -1721,7 +1957,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         }
       };
 
-      // 滑鼠拖曳直接移至指定位置
       const moveStatusOptionToPosition = (type, fromId, toId) => {
         if (!fromId || !toId || fromId === toId) return;
         const optionsList = type === "mStatus" ? mStatusOptions : matStatusOptions;
@@ -1779,14 +2014,14 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 📅 日期與班別: ${selectedDate} ${selectedShiftTime}班 (${categorizedPersonnel.dutySquad}當班)
 ----------------------------------------
 📊 出勤統計:
- - 應到人數: ${stats.expectedCount} 人
- - 當班實到: ${stats.dutyActualCount} 人 (${dutyPresentNames.join("、") || "無"})
- - 加班支援: ${stats.overtimeCount} 人 (${supportPresentNames.join("、") || "無"})
- - 現場總實到: ${stats.actualCount} 人
- - 未指派工作: ${unassignedPeople.length} 人 (${unassignedPeople.join("、") || "全數安排"})
+- 應到人數: ${stats.expectedCount} 人
+- 當班實到: ${stats.dutyActualCount} 人 (${dutyPresentNames.join("、") || "無"})
+- 加班支援: ${stats.overtimeCount} 人 (${supportPresentNames.join("、") || "無"})
+- 現場總實到: ${stats.actualCount} 人
+- 未指派工作: ${unassignedPeople.length} 人 (${unassignedPeople.join("、") || "全數安排"})
 
 🏭 機台運轉現況:
- - 正常運轉: ${stats.running} 台 | 設備異常: ${stats.down} 台 | 停機保養: ${stats.maint} 台 | 待料停機: ${stats.waitingMaterial} 台
+- 正常運轉: ${stats.running} 台 | 設備異常: ${stats.down} 台 | 停機保養: ${stats.maint} 台 | 待料停機: ${stats.waitingMaterial} 台
 
 ⚙️ 機台人員派工明細:
 ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
@@ -1895,7 +2130,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-bold text-slate-200 flex items-center gap-2">
                       <span className="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
-                      1. 檢視者模式 (靜態瀏覽)
+1. 檢視者模式 (靜態瀏覽)
                     </span>
                     <span className="text-[10px] bg-emerald-950 text-emerald-300 border border-emerald-800 px-2 py-0.5 rounded-full"> 免密碼 </span>
                   </div>
@@ -1917,7 +2152,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                   <div className="flex items-center justify-between">
                     <span className="text-sm font-bold text-slate-200 flex items-center gap-2">
                       <span className="w-2.5 h-2.5 rounded-full bg-blue-500"></span>
-                      2. 管理員登入 (全權限)
+2. 管理員登入 (全權限)
                     </span>
                     <span className="text-[10px] bg-blue-950 text-blue-300 border border-blue-800 px-2 py-0.5 rounded-full"> 需要密碼 </span>
                   </div>
@@ -2007,7 +2242,14 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
               {/* Action Buttons */}
               <div className="flex items-center flex-wrap gap-2 w-full md:w-auto justify-end">
                 
-                {/* 跨班/跨機台維修紀錄查詢按鈕 (全權限與檢視者皆可存取) */}
+                <button 
+                  onClick={() => setShowProdPlanModal(true)}
+                  className="bg-cyan-700 hover:bg-cyan-600 text-white px-3 py-1.5 rounded-md text-xs font-medium flex items-center transition shadow"
+                  title="查看與編輯每週各型號生產計畫 (KPCS)"
+                >
+                  📅 生產計畫
+                </button>
+
                 <button 
                   onClick={() => {
                     setMaintQueryDate(selectedDate);
@@ -2486,7 +2728,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
               </div>
 
               {(() => {
-                // 優先以第一台「覆捲機」作為左右欄自然分界，不強制平均填滿兩邊
                 const firstRewinderIdx = filteredMachines.findIndex(m => m.type === "覆捲機");
                 let split = firstRewinderIdx > 0 ? firstRewinderIdx : Math.ceil(filteredMachines.length / 2);
                 if (firstRewinderIdx <= 0) {
@@ -2564,7 +2805,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                                   }}
                                   className={`hover:bg-slate-800/40 transition ${isBeingDragged ? 'opacity-30 bg-blue-900/50' : ''}`}
                                 >
-                                  {/* Drag & Drop Handle and Up/Down Buttons */}
                                   <td className="p-1 text-center select-none bg-slate-950/40 border-r border-slate-800/50">
                                     <div className="flex items-center justify-center space-x-0.5 text-slate-500 hover:text-slate-200">
                                       <span 
@@ -2605,7 +2845,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                                   </td>
 
                                   <td className="p-1.5">
-                                    {/* 機台名稱點擊觸發維修紀錄彈窗 */}
                                     {(() => {
                                       const currentMachineLogs = maintenanceLogs.filter(
                                         l => l.machineName === machine.name && l.shiftKey === currentShiftKey
@@ -2849,6 +3088,318 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
 
           </main>
 
+          {/* 每週生產計畫彈跳視窗 (全螢幕檢視 / 型號支援上下調整) */}
+          {showProdPlanModal && (
+            <div className="fixed inset-0 z-50 bg-slate-900 flex flex-col h-screen w-screen p-3 sm:p-5 shadow-2xl overflow-hidden">
+              <div className="bg-slate-900 border border-slate-800 rounded-xl w-full h-full p-4 sm:p-5 shadow-2xl flex flex-col min-h-0">
+                
+                {/* 標題與週次導航 */}
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-800 gap-3 shrink-0">
+                  <div className="flex items-center space-x-2.5">
+                    <span className="p-2 bg-cyan-950 text-cyan-400 border border-cyan-800 rounded-lg text-lg">📅</span>
+                    <div>
+                      <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
+                        每週生產計畫表 (KPCS)
+                      </h3>
+                      <p className="text-xs text-slate-400">
+                        單位：<span className="text-cyan-300 font-bold">KPCS</span> ｜ 週日至週六排產計畫（管理員可拖曳型號列或點擊上下箭頭自由調整順序）
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center space-x-2">
+                    <button
+                      onClick={() => shiftProdPlanWeek(-1)}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg border border-slate-700 font-semibold transition"
+                    >
+                      ◀ 上一週
+                    </button>
+                    <button
+                      onClick={jumpToCurrentWeekPlan}
+                      className="bg-cyan-900/70 hover:bg-cyan-800 text-cyan-200 text-xs px-3 py-1.5 rounded-lg border border-cyan-700 font-bold transition"
+                    >
+                      本週
+                    </button>
+                    <button
+                      onClick={() => shiftProdPlanWeek(1)}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg border border-slate-700 font-semibold transition"
+                    >
+                      下一週 ▶
+                    </button>
+                    <button 
+                      onClick={() => setShowProdPlanModal(false)}
+                      className="text-slate-400 hover:text-white font-bold p-2 text-xl hover:bg-slate-800 rounded-lg transition ml-2"
+                      title="關閉視窗"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                </div>
+
+                {/* 計畫表格主體 */}
+                <div className="flex-1 overflow-auto border border-slate-700 rounded-xl bg-slate-950 my-3 min-h-0 shadow-inner">
+                  <table className="w-full text-left border-collapse min-w-[820px]">
+                    <thead className="sticky top-0 z-10 bg-slate-900 border-b-2 border-slate-700 shadow">
+                      <tr>
+                        <th className="p-3 border-r border-slate-700 text-cyan-300 font-bold text-sm w-44">
+                          型號 {userRole === 'admin' && <span className="text-[10px] font-normal text-slate-400">(可上下調整)</span>}
+                        </th>
+                        {prodPlanWeekDays.map(day => (
+                          <th
+                            key={day.dateStr}
+                            className={`p-3 border-r border-slate-700 text-center min-w-[96px] ${
+                              day.isToday ? "bg-cyan-950/70 text-cyan-200" : "text-slate-200"
+                            }`}
+                          >
+                            <div className="text-sm font-black font-mono">{day.mdStr}</div>
+                            <div className={`text-[11px] mt-0.5 ${day.isToday ? "text-cyan-400 font-bold" : "text-slate-400"}`}>
+                              {day.weekName} {day.isToday && "(今日)"}
+                            </div>
+                          </th>
+                        ))}
+                        <th className="p-3 border-r border-slate-700 text-right text-amber-300 font-bold text-sm w-28">
+                          週小計
+                        </th>
+                        {userRole === 'admin' && (
+                          <th className="p-3 text-center text-slate-400 font-bold text-xs w-24">
+                            操作
+                          </th>
+                        )}
+                      </tr>
+                    </thead>
+
+                    <tbody className="divide-y divide-slate-800">
+                      {productionPlans.length === 0 ? (
+                        <tr>
+                          <td colSpan={userRole === 'admin' ? 10 : 9} className="text-center py-12 text-slate-500 text-sm">
+                            目前尚無型號排產資料，請於下方新增型號列
+                          </td>
+                        </tr>
+                      ) : (
+                        productionPlans.map((plan, rowIdx) => {
+                          const rowSum = prodPlanWeekDays.reduce((acc, day) => {
+                            const val = parseFloat((plan.dailyQty && plan.dailyQty[day.dateStr]) || 0);
+                            return acc + (isNaN(val) ? 0 : val);
+                          }, 0);
+
+                          return (
+                            <tr
+                              key={plan.id}
+                              draggable={userRole === 'admin' && editingPlanModelId !== plan.id}
+                              onDragStart={(e) => {
+                                e.dataTransfer.setData('text/plain', plan.id);
+                                setDraggedPlanModelId(plan.id);
+                              }}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                const fromId = e.dataTransfer.getData('text/plain') || draggedPlanModelId;
+                                moveProdPlanModelToPosition(fromId, plan.id);
+                                setDraggedPlanModelId(null);
+                              }}
+                              className={`${rowIdx % 2 === 0 ? "bg-slate-950" : "bg-slate-900/30"} hover:bg-slate-800/50 transition ${
+                                draggedPlanModelId === plan.id ? "opacity-40 bg-cyan-950/60" : ""
+                              }`}
+                            >
+                              {/* 型號欄位 (支援上下按鈕與拖曳排序) */}
+                              <td className="p-2.5 border-r border-slate-700 font-bold text-slate-100 bg-slate-900/60">
+                                {editingPlanModelId === plan.id ? (
+                                  <div className="flex items-center space-x-1.5">
+                                    <input
+                                      type="text"
+                                      value={editingPlanModelName}
+                                      onChange={e => setEditingPlanModelName(e.target.value)}
+                                      className="w-full bg-slate-950 border border-cyan-500 text-slate-100 text-sm px-2 py-1 rounded focus:outline-none font-mono"
+                                      autoFocus
+                                    />
+                                    <button
+                                      onClick={() => handleRenameProdPlanModel(plan.id)}
+                                      className="text-emerald-400 hover:text-emerald-300 font-bold px-1.5 text-base"
+                                      title="儲存"
+                                    >
+                                      ✓
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1.5 truncate">
+                                      {userRole === 'admin' && (
+                                        <span
+                                          className="text-slate-500 hover:text-cyan-400 cursor-grab active:cursor-grabbing font-mono text-sm select-none"
+                                          title="按住拖曳可上下調整型號順序"
+                                        >
+                                          ⠿
+                                        </span>
+                                      )}
+                                      <span className="text-base font-mono tracking-wide text-cyan-100 truncate">{plan.model}</span>
+                                    </div>
+                                    {userRole === 'admin' && (
+                                      <div className="flex flex-col text-[10px] leading-none bg-slate-950/80 border border-slate-700/80 rounded px-1 py-0.5 shrink-0">
+                                        <button
+                                          type="button"
+                                          disabled={rowIdx === 0}
+                                          onClick={() => moveProdPlanModelByOffset(plan.id, -1)}
+                                          className={`hover:text-cyan-300 py-0.5 ${rowIdx === 0 ? "opacity-25 cursor-not-allowed" : "text-slate-300"}`}
+                                          title="向上移動"
+                                        >
+                                          ▲
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={rowIdx === productionPlans.length - 1}
+                                          onClick={() => moveProdPlanModelByOffset(plan.id, 1)}
+                                          className={`hover:text-cyan-300 py-0.5 ${rowIdx === productionPlans.length - 1 ? "opacity-25 cursor-not-allowed" : "text-slate-300"}`}
+                                          title="向下移動"
+                                        >
+                                          ▼
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+
+                              {/* 週日 ~ 週六 數量儲存格 (直接點擊輸入數字) */}
+                              {prodPlanWeekDays.map(day => {
+                                const cellVal = (plan.dailyQty && plan.dailyQty[day.dateStr]) || "";
+                                return (
+                                  <td
+                                    key={day.dateStr}
+                                    className={`p-0 border-r border-slate-700 ${
+                                      day.isToday ? "bg-cyan-950/20" : ""
+                                    }`}
+                                  >
+                                    {userRole === 'admin' ? (
+                                      <input
+                                        type="text"
+                                        inputMode="decimal"
+                                        value={cellVal}
+                                        onChange={e => handleUpdateProdPlanCell(plan.id, day.dateStr, e.target.value)}
+                                        placeholder=""
+                                        className="w-full h-full min-h-[48px] px-3 py-2.5 bg-transparent text-right font-mono text-base font-bold text-slate-100 focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-cyan-400 transition"
+                                      />
+                                    ) : (
+                                      <div className="min-h-[48px] px-3 py-2.5 text-right font-mono text-base font-bold text-slate-100 flex items-center justify-end">
+                                        {cellVal}
+                                      </div>
+                                    )}
+                                  </td>
+                                );
+                              })}
+
+                              {/* 單一型號週小計 */}
+                              <td className="p-3 border-r border-slate-700 text-right font-mono font-bold text-amber-300 bg-slate-900/40 text-sm">
+                                {rowSum > 0 ? Number(rowSum.toFixed(2)) : "-"}
+                              </td>
+
+                              {/* 型號編輯 / 刪除按鈕 */}
+                              {userRole === 'admin' && (
+                                <td className="p-2 text-center whitespace-nowrap">
+                                  <button
+                                    onClick={() => {
+                                      setEditingPlanModelId(plan.id);
+                                      setEditingPlanModelName(plan.model);
+                                    }}
+                                    className="text-slate-400 hover:text-blue-300 hover:bg-slate-800 px-2 py-1.5 rounded-lg text-sm transition"
+                                    title="編輯型號名稱"
+                                  >
+                                    ✏️
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteProdPlanModel(plan.id, plan.model)}
+                                    className="text-slate-400 hover:text-rose-400 hover:bg-slate-800 px-2 py-1.5 rounded-lg text-sm transition ml-1"
+                                    title="刪除此型號列"
+                                  >
+                                    🗑
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+
+                    {/* 底部每日總計列 */}
+                    {productionPlans.length > 0 && (
+                      <tfoot className="sticky bottom-0 z-10 bg-slate-900 border-t-2 border-slate-600 shadow-lg">
+                        <tr>
+                          <td className="p-3 border-r border-slate-700 font-bold text-slate-300 text-sm">
+                            每日合計
+                          </td>
+                          {prodPlanWeekDays.map(day => {
+                            const colSum = productionPlans.reduce((acc, plan) => {
+                              const val = parseFloat((plan.dailyQty && plan.dailyQty[day.dateStr]) || 0);
+                              return acc + (isNaN(val) ? 0 : val);
+                            }, 0);
+                            return (
+                              <td
+                                key={day.dateStr}
+                                className={`p-3 border-r border-slate-700 text-right font-mono font-bold text-sm ${
+                                  day.isToday ? "bg-cyan-950/60 text-cyan-300" : "text-emerald-300"
+                                }`}
+                              >
+                                {colSum > 0 ? Number(colSum.toFixed(2)) : "-"}
+                              </td>
+                            );
+                          })}
+                          <td className="p-3 border-r border-slate-700 text-right font-mono font-black text-amber-300 text-base">
+                            {(() => {
+                              const grandTotal = productionPlans.reduce((acc, plan) => {
+                                return acc + prodPlanWeekDays.reduce((dAcc, day) => {
+                                  const v = parseFloat((plan.dailyQty && plan.dailyQty[day.dateStr]) || 0);
+                                  return dAcc + (isNaN(v) ? 0 : v);
+                                }, 0);
+                              }, 0);
+                              return grandTotal > 0 ? Number(grandTotal.toFixed(2)) : "-";
+                            })()}
+                          </td>
+                          {userRole === 'admin' && <td className="p-3"></td>}
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+
+                {/* 底部：新增型號列 + 關閉按鈕 */}
+                <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
+                  {userRole === 'admin' ? (
+                    <form onSubmit={handleAddProdPlanModel} className="flex items-center space-x-2 w-full sm:w-auto">
+                      <input
+                        type="text"
+                        list="model-suggestions-simple"
+                        placeholder="輸入新機型代號 (如 P50B)..."
+                        value={newPlanModelInput}
+                        onChange={e => setNewPlanModelInput(e.target.value)}
+                        className="bg-slate-950 border border-slate-700 text-slate-100 text-sm px-3.5 py-2 rounded-lg focus:outline-none focus:border-cyan-500 font-mono w-full sm:w-64"
+                      />
+                      <datalist id="model-suggestions-simple">
+                        {pmMatStatusOptions.map(m => <option key={m} value={m} />)}
+                      </datalist>
+                      <button
+                        type="submit"
+                        className="bg-cyan-700 hover:bg-cyan-600 text-white text-sm font-bold px-4 py-2 rounded-lg shadow whitespace-nowrap transition"
+                      >
+                        + 新增型號列
+                      </button>
+                    </form>
+                  ) : (
+                    <span className="text-xs text-slate-400">檢視模式：僅供瀏覽每週生產計畫</span>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowProdPlanModal(false)}
+                    className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm px-6 py-2 rounded-lg border border-slate-700 font-semibold shadow w-full sm:w-auto transition"
+                  >
+                    關閉視窗
+                  </button>
+                </div>
+
+              </div>
+            </div>
+          )}
+
           {/* 全區域跨班/跨機台維修記錄查詢 Modal (全螢幕滿版視窗) */}
           {showMaintQueryModal && (
             <div className="fixed inset-0 z-50 bg-slate-900 flex flex-col h-screen w-screen p-3 sm:p-5 shadow-2xl overflow-hidden">
@@ -2954,19 +3505,16 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                   </div>
                 </div>
 
-                {/* 統計摘要資訊 (含查詢期間總歷時/總時數) */}
+                {/* 統計摘要資訊 */}
                 <div className="flex items-center justify-between px-2 mb-2 text-xs text-slate-400 shrink-0 flex-wrap gap-2">
                   <div className="flex items-center space-x-4 flex-wrap gap-y-1">
                     <span>查詢結果: <strong className="text-amber-400 font-bold text-sm">{queriedMaintLogs.length}</strong> 筆記錄</span>
-                    
-                    {/* 新增顯示查詢期間維修總時數 */}
                     <span className="bg-amber-950/80 border border-amber-800/80 px-2.5 py-1 rounded-lg text-amber-200 font-medium flex items-center gap-1.5">
                       <span>⏱️ 查詢期間總維修歷時:</span>
                       <strong className="text-amber-300 font-bold text-sm">
                         {formatTotalHoursStr(totalQueryMaintMinutes)}
                       </strong>
                     </span>
-
                     <span>處理中: <strong className="text-rose-400 font-bold text-sm">{queriedMaintLogs.filter(l => !l.endTime).length}</strong> 筆</span>
                     <span>完修: <strong className="text-emerald-400 font-bold text-sm">{queriedMaintLogs.filter(l => !!l.endTime).length}</strong> 筆</span>
                   </div>
@@ -2985,7 +3533,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                   </button>
                 </div>
 
-                {/* 紀錄數據列表 (滿版延伸區塊) */}
+                {/* 紀錄數據列表 */}
                 <div className="flex-1 overflow-y-auto border border-slate-800 rounded-xl bg-slate-950/60 min-h-0 shadow-inner">
                   <table className="w-full text-left border-collapse text-xs">
                     <thead className="bg-slate-950 text-slate-300 sticky top-0 z-10 border-b border-slate-800 shadow">
@@ -3087,7 +3635,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
             <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-2xl w-full p-5 shadow-2xl flex flex-col max-h-[90vh]">
                 
-                {/* Modal Header */}
                 <div className="flex items-center justify-between pb-3 border-b border-slate-800 shrink-0">
                   <div className="flex items-center space-x-2">
                     <span className="p-1.5 bg-blue-950 text-blue-400 border border-blue-800 rounded-lg text-base">🔧</span>
@@ -3113,8 +3660,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                 </div>
 
                 <div className="flex-1 overflow-y-auto py-4 space-y-4 pr-1 min-h-0">
-                  
-                  {/* Maintenance Records List for Current Shift */}
                   <div>
                     <div className="flex items-center justify-between mb-2">
                       <span className="text-xs font-bold text-slate-200 flex items-center gap-1.5">
@@ -3204,7 +3749,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                     })()}
                   </div>
 
-                  {/* Add / Edit Form (Admin Only) */}
                   {userRole === 'admin' && (
                     <form onSubmit={handleAddOrUpdateMaintLog} className="bg-slate-950 border border-slate-800 p-3.5 rounded-xl space-y-3">
                       <div className="flex items-center justify-between pb-1 border-b border-slate-800">
@@ -3225,7 +3769,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         )}
                       </div>
 
-                      {/* Quick Issue Category Tags (可編輯選項) */}
                       <div>
                         <div className="flex items-center justify-between mb-1">
                           <label className="text-[11px] font-semibold text-slate-400">1. 異常原因 / 維修項目</label>
@@ -3238,7 +3781,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                           </button>
                         </div>
 
-                        {/* 管理模式：新增選項輸入框 */}
                         {isManagingMaintTags && (
                           <div className="flex items-center space-x-1.5 mb-2 bg-slate-900 p-2 rounded border border-slate-800">
                             <input
@@ -3298,7 +3840,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         />
                       </div>
 
-                      {/* Start & End DateTime Inputs */}
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                           <div className="flex items-center justify-between mb-1">
@@ -3322,7 +3863,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         <div>
                           <div className="flex items-center justify-between mb-1">
                             <label className="text-[11px] font-semibold text-slate-400">
-                              3. 結束日期與時間 <span className="text-amber-400 font-normal">(未填改設備異常)</span>
+3. 結束日期與時間 <span className="text-amber-400 font-normal">(未填改設備異常)</span>
                             </label>
                             <button
                               type="button"
@@ -3341,7 +3882,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         </div>
                       </div>
 
-                      {/* Note Input */}
                       <div>
                         <label className="block text-[11px] font-semibold text-slate-400 mb-1">4. 備註 / 處置說明</label>
                         <input
@@ -3667,8 +4207,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                 </div>
 
                 <div className="flex-1 grid grid-cols-1 md:grid-cols-3 gap-4 py-4 min-h-0 overflow-hidden">
-                  
-                  {/* Left Column: Group List & Search */}
                   <div className="bg-slate-950/80 border border-slate-800 rounded-lg p-3 flex flex-col min-h-0">
                     <div className="flex items-center justify-between mb-2 shrink-0">
                       <span className="text-xs font-bold text-slate-300">技能分組清單</span>
@@ -3736,7 +4274,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                     </div>
                   </div>
 
-                  {/* Right Column: Active Group Config Panel */}
                   <div className="md:col-span-2 bg-slate-950/80 border border-slate-800 rounded-lg p-4 flex flex-col min-h-0 overflow-hidden">
                     {(() => {
                       const currentList = Array.isArray(skillGroups) && skillGroups.length > 0 ? skillGroups : DEFAULT_SKILL_GROUPS;
@@ -3754,7 +4291,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
 
                       return (
                         <div className="flex-1 flex flex-col min-h-0 space-y-3 overflow-y-auto pr-1">
-                          
                           <div>
                             <label className="block text-xs font-bold text-slate-300 mb-1">分組名稱</label>
                             <input
@@ -3768,7 +4304,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                           <div>
                             <div className="flex items-center justify-between mb-1.5">
                               <span className="text-xs font-bold text-blue-300 flex items-center gap-1">
-                                ⚙️️ 1. 涵蓋機台 ({activeMachines.length} 台)
+                                ⚙ 1. 涵蓋機台 ({activeMachines.length} 台)
                               </span>
                               <span className="text-[10px] text-slate-400">(勾選屬於此分組的機台)</span>
                             </div>
@@ -3943,7 +4479,6 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         </button>
                       )}
 
-                      {/* 上下調整位置按鈕 (管理模式或一般模式皆可用) */}
                       {userRole === 'admin' && (
                         <div className="flex items-center space-x-1 shrink-0">
                           <div className="flex flex-col text-[10px] bg-slate-800 rounded border border-slate-700 p-0.5">
@@ -4005,7 +4540,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         onClick={() => setIsManagingStatuses(!isManagingStatuses)}
                         className="text-xs text-blue-400 hover:underline font-medium"
                       >
-                        {isManagingStatuses ? "✓ 完成選項管理" : "⚙️️ 管理/編輯狀態選項"}
+                        {isManagingStatuses ? "✓ 完成選項管理" : "⚙ 管理/編輯狀態選項"}
                       </button>
                     </div>
 
