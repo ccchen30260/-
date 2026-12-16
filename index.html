@@ -1599,31 +1599,71 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           return;
         }
 
-        const freqMap = {};
-        Object.values(schedulesMap).forEach(shiftRecord => {
-          if (shiftRecord && shiftRecord.machines) {
-            shiftRecord.machines.forEach(m => {
-              if (!freqMap[m.name]) freqMap[m.name] = {};
-              if (m.operator) {
-                freqMap[m.name][m.operator] = (freqMap[m.name][m.operator] || 0) + 1;
-              }
-              if (m.backup) {
-                freqMap[m.name][m.backup] = (freqMap[m.name][m.backup] || 0) + 1;
-              }
-            });
-          }
+        // 1. 統計歷史排班記錄 (區分操作員與預備員經驗次數，並給予近期已儲存紀錄額外權重)
+        const opFreqMap = {};
+        const bkFreqMap = {};
+        const sortedHistoryKeys = Object.keys(schedulesMap)
+          .filter(k => schedulesMap[k] && schedulesMap[k].explicitlySaved !== false && Array.isArray(schedulesMap[k].machines))
+          .sort();
+
+        sortedHistoryKeys.forEach((shiftKey, idx) => {
+          const shiftRecord = schedulesMap[shiftKey];
+          // 越近期的排班記錄權重稍高，方便延續慣性同時參考總經驗次數
+          const recencyWeight = 1 + (idx / Math.max(sortedHistoryKeys.length, 1)) * 0.5;
+          shiftRecord.machines.forEach(m => {
+            if (!opFreqMap[m.name]) opFreqMap[m.name] = {};
+            if (!bkFreqMap[m.name]) bkFreqMap[m.name] = {};
+            if (m.operator) {
+              opFreqMap[m.name][m.operator] = (opFreqMap[m.name][m.operator] || 0) + recencyWeight;
+            }
+            if (m.backup) {
+              bkFreqMap[m.name][m.backup] = (bkFreqMap[m.name][m.backup] || 0) + recencyWeight;
+            }
+            if (m.backup2) {
+              bkFreqMap[m.name][m.backup2] = (bkFreqMap[m.name][m.backup2] || 0) + recencyWeight;
+            }
+          });
         });
 
         const validGroups = Array.isArray(skillGroups) && skillGroups.length > 0 ? skillGroups : DEFAULT_SKILL_GROUPS;
-        
-        const isQualified = (personName, machineName) => {
-          return validGroups.some(g => 
-            Array.isArray(g.machines) && g.machines.includes(machineName) &&
+
+        const isQualified = (personName, machineNames) => {
+          const matchingGroups = validGroups.filter(g =>
+            Array.isArray(g.machines) && g.machines.some(gm => machineNames.includes(gm))
+          );
+          // 若該機台未設定任何技能分組，則所有人皆具備資格
+          if (matchingGroups.length === 0) return true;
+          return matchingGroups.some(g =>
             Array.isArray(g.members) && g.members.includes(personName)
           );
         };
 
-        let currentAssigned = new Set();
+        // 計算某位人員在指定機台群組上的歷史經驗分數 (優先對應角色，次要參考另一角色經驗)
+        const getHistoryScore = (personName, machineNames, roleType) => {
+          let primaryScore = 0;
+          let secondaryScore = 0;
+          machineNames.forEach(mName => {
+            if (roleType === "operator") {
+              primaryScore += (opFreqMap[mName] && opFreqMap[mName][personName]) || 0;
+              secondaryScore += (bkFreqMap[mName] && bkFreqMap[mName][personName]) || 0;
+            } else {
+              primaryScore += (bkFreqMap[mName] && bkFreqMap[mName][personName]) || 0;
+              secondaryScore += (opFreqMap[mName] && opFreqMap[mName][personName]) || 0;
+            }
+          });
+          return primaryScore * 10 + secondaryScore * 3;
+        };
+
+        // 計算某人可勝任的機台數量 (稀缺人才優先保留給專屬機台，避免通用站別把專業機台人員佔走)
+        const getPersonFlexibility = (personName) => {
+          let count = 0;
+          machines.forEach(m => {
+            if (isQualified(personName, [m.name])) count++;
+          });
+          return count;
+        };
+
+        const currentAssigned = new Set();
         const nextMachines = machines.map(m => {
           const newM = { ...m };
           if (newM.operator) currentAssigned.add(newM.operator);
@@ -1634,73 +1674,111 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
         let assignCount = 0;
 
-        const assignForMachines = (machineNames) => {
-           const targetMs = nextMachines.filter(m => machineNames.includes(m.name));
-           if (targetMs.length === 0) return;
-           
-           if (!targetMs.some(m => m.mStatus === "正常運轉")) return;
-           
-           const leadMachine = targetMs[0];
-
-           if (leadMachine.name === "QC" || leadMachine.name === "極片搬運") {
-              if (!leadMachine.backup) {
-                let bestBk = null;
-                let bestScore = -1;
-                for (const p of availablePool) {
-                  if (currentAssigned.has(p)) continue;
-                  if (!isQualified(p, leadMachine.name)) continue;
-                  
-                  let score = freqMap[leadMachine.name] && freqMap[leadMachine.name][p] ? freqMap[leadMachine.name][p] : 0;
-                  if (score > bestScore) {
-                    bestScore = score;
-                    bestBk = p;
-                  }
-                }
-                if (bestBk) {
-                  targetMs.forEach(m => m.backup = bestBk);
-                  currentAssigned.add(bestBk);
-                  assignCount++;
-                }
-              }
-              if (!leadMachine.backup2) {
-                let bestBk2 = null;
-                let bestScore2 = -1;
-                for (const p of availablePool) {
-                  if (currentAssigned.has(p)) continue;
-                  if (!isQualified(p, leadMachine.name)) continue;
-                  
-                  let score = freqMap[leadMachine.name] && freqMap[leadMachine.name][p] ? freqMap[leadMachine.name][p] : 0;
-                  if (score > bestScore2) {
-                    bestScore2 = score;
-                    bestBk2 = p;
-                  }
-                }
-                if (bestBk2) {
-                  targetMs.forEach(m => m.backup2 = bestBk2);
-                  currentAssigned.add(bestBk2);
-                  assignCount++;
-                }
-              }
-           }
-        };
-
-        REWINDER_GROUPS.forEach(group => {
-           assignForMachines(group.members);
-        });
+        // 建立待排班單位清單 (將覆捲機一組/二組視為單一共用排班單位)
+        const processedMachineIds = new Set();
+        const schedulingUnits = [];
 
         nextMachines.forEach(m => {
+          if (processedMachineIds.has(m.id)) return;
           const group = REWINDER_GROUPS.find(g => g.members.includes(m.name));
-          if (group) return; 
-          assignForMachines([m.name]);
+          if (group) {
+            const groupMachines = nextMachines.filter(item => group.members.includes(item.name));
+            groupMachines.forEach(gm => processedMachineIds.add(gm.id));
+            schedulingUnits.push({
+              label: group.name.split(' ')[0],
+              machines: groupMachines,
+              machineNames: groupMachines.map(gm => gm.name)
+            });
+          } else {
+            processedMachineIds.add(m.id);
+            schedulingUnits.push({
+              label: m.name,
+              machines: [m],
+              machineNames: [m.name]
+            });
+          }
+        });
+
+        // 挑選最佳人選函式
+        const pickBestCandidate = (machineNames, roleType) => {
+          const candidates = availablePool.filter(
+            p => !currentAssigned.has(p) && isQualified(p, machineNames)
+          );
+          if (candidates.length === 0) return null;
+
+          candidates.sort((a, b) => {
+            const scoreA = getHistoryScore(a, machineNames, roleType);
+            const scoreB = getHistoryScore(b, machineNames, roleType);
+            if (Math.abs(scoreB - scoreA) > 0.01) return scoreB - scoreA;
+
+            // 歷史分數相同時：優先使用「技能較專一」的人員，把多能工留給後面其他機台
+            const flexA = getPersonFlexibility(a);
+            const flexB = getPersonFlexibility(b);
+            if (flexA !== flexB) return flexA - flexB;
+
+            // 其次優先指派當班正職人員
+            const isDutyA = dutyPresent.includes(a) ? 1 : 0;
+            const isDutyB = dutyPresent.includes(b) ? 1 : 0;
+            return isDutyB - isDutyA;
+          });
+
+          return candidates[0];
+        };
+
+        // 篩選出處於「正常運轉」的排班單位，並依「合格人數少（難找人）」優先排序
+        const activeUnits = schedulingUnits
+          .filter(unit => unit.machines.some(m => m.mStatus === "正常運轉"))
+          .sort((a, b) => {
+            const qualCountA = availablePool.filter(p => isQualified(p, a.machineNames)).length;
+            const qualCountB = availablePool.filter(p => isQualified(p, b.machineNames)).length;
+            return qualCountA - qualCountB;
+          });
+
+        // 第一階段：優先補齊所有正常運轉機台的「操作員」(QC 與極片搬運僅設預備員)
+        activeUnits.forEach(unit => {
+          const leadMachine = unit.machines[0];
+          if (leadMachine.name === "QC" || leadMachine.name === "極片搬運") return;
+
+          if (!leadMachine.operator) {
+            const bestOp = pickBestCandidate(unit.machineNames, "operator");
+            if (bestOp) {
+              unit.machines.forEach(m => { m.operator = bestOp; });
+              currentAssigned.add(bestOp);
+              assignCount++;
+            }
+          }
+        });
+
+        // 第二階段：若現場仍有未指派的出勤人員，依歷史記錄與分組補齊「預備員」(包含 QC / 極片搬運的預備員與第3人)
+        activeUnits.forEach(unit => {
+          const leadMachine = unit.machines[0];
+
+          if (!leadMachine.backup) {
+            const bestBk = pickBestCandidate(unit.machineNames, "backup");
+            if (bestBk) {
+              unit.machines.forEach(m => { m.backup = bestBk; });
+              currentAssigned.add(bestBk);
+              assignCount++;
+            }
+          }
+
+          if ((leadMachine.name === "QC" || leadMachine.name === "極片搬運") && !leadMachine.backup2) {
+            const bestBk2 = pickBestCandidate(unit.machineNames, "backup");
+            if (bestBk2) {
+              unit.machines.forEach(m => { m.backup2 = bestBk2; });
+              currentAssigned.add(bestBk2);
+              assignCount++;
+            }
+          }
         });
 
         setMachines(nextMachines);
         pushToSupabase({ machines: nextMachines });
         
         if (assignCount > 0) {
-          showNotice(`已依照歷史紀錄智能安排 ${assignCount} 個崗位！`, "success");
+          showNotice(`已依歷史排班紀錄與機台人員分組，自動安排 ${assignCount} 個崗位！`, "success");
         } else {
-          showNotice("目前無符合條件的人員可自動安排（或人員已全數派完）", "info");
+          showNotice("目前無符合分組資格的人員可自動安排（或正常運轉機台與人員已全數派完）", "info");
         }
       };
 
