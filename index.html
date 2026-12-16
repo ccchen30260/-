@@ -1734,39 +1734,53 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             return qualCountA - qualCountB;
           });
 
-        // 第一階段：優先補齊所有正常運轉機台的「操作員」(QC 與極片搬運僅設預備員)
+        // 第一階段（正常編制）：
+        // 1. 領班 / 羅得B / Kaido / 先導（及覆捲機/折彎機）：正常各排 1 名「操作員」
+        // 2. QC / 極片搬運（出極片）：正常各排 2 人（填入 預備員 與 預備員2）
         activeUnits.forEach(unit => {
           const leadMachine = unit.machines[0];
-          if (leadMachine.name === "QC" || leadMachine.name === "極片搬運") return;
+          const isQcOrMaterial = (leadMachine.name === "QC" || leadMachine.name === "極片搬運");
 
-          if (!leadMachine.operator) {
-            const bestOp = pickBestCandidate(unit.machineNames, "operator");
-            if (bestOp) {
-              unit.machines.forEach(m => { m.operator = bestOp; });
-              currentAssigned.add(bestOp);
-              assignCount++;
+          if (isQcOrMaterial) {
+            if (!leadMachine.backup) {
+              const bestBk1 = pickBestCandidate(unit.machineNames, "backup");
+              if (bestBk1) {
+                unit.machines.forEach(m => { m.backup = bestBk1; });
+                currentAssigned.add(bestBk1);
+                assignCount++;
+              }
+            }
+            if (!leadMachine.backup2) {
+              const bestBk2 = pickBestCandidate(unit.machineNames, "backup");
+              if (bestBk2) {
+                unit.machines.forEach(m => { m.backup2 = bestBk2; });
+                currentAssigned.add(bestBk2);
+                assignCount++;
+              }
+            }
+          } else {
+            if (!leadMachine.operator) {
+              const bestOp = pickBestCandidate(unit.machineNames, "operator");
+              if (bestOp) {
+                unit.machines.forEach(m => { m.operator = bestOp; });
+                currentAssigned.add(bestOp);
+                assignCount++;
+              }
             }
           }
         });
 
-        // 第二階段：若現場仍有未指派的出勤人員，依歷史記錄與分組補齊「預備員」(包含 QC / 極片搬運的預備員與第3人)
+        // 第二階段（多餘人力安排）：
+        // 若現場仍有多餘出勤人員，優先為 QC / 極片搬運（出極片）安排第 3 人（填入 操作員 欄位）
         activeUnits.forEach(unit => {
           const leadMachine = unit.machines[0];
+          const isQcOrMaterial = (leadMachine.name === "QC" || leadMachine.name === "極片搬運");
 
-          if (!leadMachine.backup) {
-            const bestBk = pickBestCandidate(unit.machineNames, "backup");
-            if (bestBk) {
-              unit.machines.forEach(m => { m.backup = bestBk; });
-              currentAssigned.add(bestBk);
-              assignCount++;
-            }
-          }
-
-          if ((leadMachine.name === "QC" || leadMachine.name === "極片搬運") && !leadMachine.backup2) {
-            const bestBk2 = pickBestCandidate(unit.machineNames, "backup");
-            if (bestBk2) {
-              unit.machines.forEach(m => { m.backup2 = bestBk2; });
-              currentAssigned.add(bestBk2);
+          if (isQcOrMaterial && !leadMachine.operator) {
+            const bestThird = pickBestCandidate(unit.machineNames, "backup");
+            if (bestThird) {
+              unit.machines.forEach(m => { m.operator = bestThird; });
+              currentAssigned.add(bestThird);
               assignCount++;
             }
           }
