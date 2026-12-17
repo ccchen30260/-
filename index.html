@@ -568,6 +568,13 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       const [editingPlanModelId, setEditingPlanModelId] = useState(null);
       const [editingPlanModelName, setEditingPlanModelName] = useState("");
       const [draggedPlanModelId, setDraggedPlanModelId] = useState(null);
+      // 生產計畫視窗分頁 ('plan' = 生產計畫, 'output' = 每日產出日/夜班)
+      const [prodPlanTab, setProdPlanTab] = useState("plan");
+      // 每日產出 State (依型號與日期_日/夜班記錄實際產出KPCS)
+      const [dailyOutputs, setDailyOutputs] = useState(() => {
+        const saved = localStorage.getItem("mfg_board_daily_outputs_v1");
+        return saved ? JSON.parse(saved) : {};
+      });
 
       // 判斷是否有未同步變更
       const isDirty = useMemo(() => {
@@ -748,6 +755,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                 if (cloudState.maintIssueTags) setMaintIssueTags(cloudState.maintIssueTags);
                 if (cloudState.resignedEmployees) setResignedEmployees(cloudState.resignedEmployees);
                 if (cloudState.productionPlans) setProductionPlans(cloudState.productionPlans);
+                if (cloudState.dailyOutputs) setDailyOutputs(cloudState.dailyOutputs);
                 if (cloudState.adminPassword) {
                   setAdminPassword(cloudState.adminPassword);
                   localStorage.setItem("mfg_board_admin_pw_v3", cloudState.adminPassword);
@@ -803,6 +811,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                     if (remote.maintenanceLogs) setMaintenanceLogs(remote.maintenanceLogs);
                     if (remote.resignedEmployees) setResignedEmployees(remote.resignedEmployees);
                     if (remote.productionPlans) setProductionPlans(remote.productionPlans);
+                    if (remote.dailyOutputs) setDailyOutputs(remote.dailyOutputs);
                     if (remote.adminPassword && remote.adminPassword !== adminPassword) {
                       setAdminPassword(remote.adminPassword);
                       localStorage.setItem("mfg_board_admin_pw_v3", remote.adminPassword);
@@ -846,6 +855,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                 if (remote.maintenanceLogs) setMaintenanceLogs(remote.maintenanceLogs);
                 if (remote.resignedEmployees) setResignedEmployees(remote.resignedEmployees);
                 if (remote.productionPlans) setProductionPlans(remote.productionPlans);
+                if (remote.dailyOutputs) setDailyOutputs(remote.dailyOutputs);
                 if (remote.adminPassword && remote.adminPassword !== adminPassword) {
                   setAdminPassword(remote.adminPassword);
                   localStorage.setItem("mfg_board_admin_pw_v3", remote.adminPassword);
@@ -1001,6 +1011,7 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             adminPassword,
             resignedEmployees,
             productionPlans,
+            dailyOutputs,
             ...updatedFields,
             schedulesMap: newSchedulesMap
           };
@@ -1235,6 +1246,25 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           };
         });
         saveProductionPlansList(updated);
+      };
+
+      const saveDailyOutputsMap = (updatedMap) => {
+        setDailyOutputs(updatedMap);
+        localStorage.setItem("mfg_board_daily_outputs_v1", JSON.stringify(updatedMap));
+        pushToSupabase({ dailyOutputs: updatedMap });
+      };
+
+      const handleUpdateDailyOutputCell = (modelId, dateStr, shift, val) => {
+        const cleanVal = val.replace(/[^0-9.]/g, '');
+        const key = `${dateStr}_${shift}`;
+        const updated = {
+          ...dailyOutputs,
+          [modelId]: {
+            ...(dailyOutputs[modelId] || {}),
+            [key]: cleanVal
+          }
+        };
+        saveDailyOutputsMap(updated);
       };
 
       const handleAddProdPlanModel = (e) => {
@@ -1893,7 +1923,8 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         const overtimeCount = supportCheckedCount;
         const actualCount = dutyCheckedCount + supportCheckedCount;
         const isCountedMachine = m => m.type !== "" || m.name === "折彎機";
-        const running = machines.filter(m => m.mStatus === "正常運轉" && isCountedMachine(m)).length;
+        // 正常運轉機台：僅計算「已指派操作員實際生產中」且機況為「正常運轉」的機台
+        const running = machines.filter(m => m.mStatus === "正常運轉" && isCountedMachine(m) && Boolean(m.operator && m.operator.trim())).length;
         const down = machines.filter(m => m.mStatus === "設備異常" && isCountedMachine(m)).length;
         const maint = machines.filter(m => m.mStatus === "停機保養" && isCountedMachine(m)).length;
         
@@ -2577,6 +2608,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
               <div className="bg-slate-900/80 border border-slate-800 p-3 rounded-lg shadow-sm">
                 <div className="text-xs text-emerald-400 font-medium">正常運轉機台</div>
                 <div className="text-2xl font-bold text-emerald-400 mt-1">{stats.running} <span className="text-xs text-slate-400 font-normal">台</span></div>
+                <div className="text-[10px] text-slate-400 mt-0.5">(實際有人員生產中)</div>
               </div>
               <div className="bg-slate-900/80 border border-slate-800 p-3 rounded-lg shadow-sm">
                 <div className="text-xs text-rose-400 font-medium">設備異常機台</div>
@@ -3201,13 +3233,41 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                 {/* 標題與週次導航 */}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-800 gap-3 shrink-0">
                   <div className="flex items-center space-x-2.5">
-                    <span className="p-2 bg-cyan-950 text-cyan-400 border border-cyan-800 rounded-lg text-lg">📅</span>
+                    <span className="p-2 bg-cyan-950 text-cyan-400 border border-cyan-800 rounded-lg text-lg">
+                      {prodPlanTab === "plan" ? "📅" : "📊"}
+                    </span>
                     <div>
-                      <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
-                        每週生產計畫表 (KPCS)
-                      </h3>
-                      <p className="text-xs text-slate-400">
-                        單位：<span className="text-cyan-300 font-bold">KPCS</span> ｜ 週日至週六排產計畫（管理員可拖曳型號列或點擊上下箭頭自由調整順序）
+                      <div className="flex items-center gap-3 flex-wrap">
+                        <h3 className="text-lg font-bold text-slate-100 flex items-center gap-2">
+                          每週生產計畫表 (KPCS)
+                        </h3>
+                        <div className="inline-flex bg-slate-950 border border-slate-800 p-0.5 rounded-lg">
+                          <button
+                            type="button"
+                            onClick={() => setProdPlanTab("plan")}
+                            className={`px-3 py-1 rounded-md text-xs font-bold transition ${
+                              prodPlanTab === "plan"
+                                ? "bg-cyan-700 text-white shadow"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            📋 生產計畫
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setProdPlanTab("output")}
+                            className={`px-3 py-1 rounded-md text-xs font-bold transition ${
+                              prodPlanTab === "output"
+                                ? "bg-emerald-700 text-white shadow"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            📊 每日產出 (日/夜班)
+                          </button>
+                        </div>
+                      </div>
+                      <p className="text-xs text-slate-400 mt-0.5">
+                        單位：<span className="text-cyan-300 font-bold">KPCS</span> ｜ {prodPlanTab === "plan" ? "週日至週六排產計畫（管理員可拖曳型號列或點擊上下箭頭自由調整順序）" : "依型號同步記錄每日「☀️ 日班」與「🌙 夜班」實際產出數量"}
                       </p>
                     </div>
                   </div>
@@ -3242,6 +3302,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                 </div>
 
                 {/* 計畫表格主體 */}
+                {prodPlanTab === "plan" ? (
                 <div className="flex-1 overflow-auto border border-slate-700 rounded-xl bg-slate-950 my-3 min-h-0 shadow-inner">
                   <table className="w-full text-left border-collapse min-w-[820px]">
                     <thead className="sticky top-0 z-10 bg-slate-900 border-b-2 border-slate-700 shadow">
@@ -3465,6 +3526,266 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                     )}
                   </table>
                 </div>
+                ) : (
+                <div className="flex-1 overflow-auto border border-slate-700 rounded-xl bg-slate-950 my-3 min-h-0 shadow-inner">
+                  <table className="w-full text-left border-collapse min-w-[1080px]">
+                    <thead className="sticky top-0 z-10 bg-slate-900 border-b-2 border-slate-700 shadow">
+                      <tr>
+                        <th rowSpan={2} className="p-3 border-r border-slate-700 text-emerald-300 font-bold text-sm w-44 align-middle">
+                          型號 {userRole === 'admin' && <span className="text-[10px] font-normal text-slate-400 block">(與計畫表同步)</span>}
+                        </th>
+                        {prodPlanWeekDays.map(day => (
+                          <th
+                            key={day.dateStr}
+                            colSpan={2}
+                            className={`p-2 border-r border-b border-slate-700 text-center ${
+                              day.isToday ? "bg-emerald-950/70 text-emerald-200" : "text-slate-200"
+                            }`}
+                          >
+                            <div className="text-sm font-black font-mono">{day.mdStr}</div>
+                            <div className={`text-[11px] mt-0.5 ${day.isToday ? "text-emerald-400 font-bold" : "text-slate-400"}`}>
+                              {day.weekName} {day.isToday && "(今日)"}
+                            </div>
+                          </th>
+                        ))}
+                        <th rowSpan={2} className="p-3 border-r border-slate-700 text-right text-amber-300 font-bold text-sm w-28 align-middle">
+                          週小計
+                        </th>
+                        {userRole === 'admin' && (
+                          <th rowSpan={2} className="p-3 text-center text-slate-400 font-bold text-xs w-24 align-middle">
+                            操作
+                          </th>
+                        )}
+                      </tr>
+                      <tr>
+                        {prodPlanWeekDays.map(day => (
+                          <React.Fragment key={day.dateStr}>
+                            <th className={`py-1.5 px-1 border-r border-slate-700 text-center text-[11px] font-bold min-w-[68px] ${day.isToday ? "bg-amber-950/40 text-amber-300" : "bg-slate-900/90 text-amber-400/90"}`}>
+                              ☀️ 日
+                            </th>
+                            <th className={`py-1.5 px-1 border-r border-slate-700 text-center text-[11px] font-bold min-w-[68px] ${day.isToday ? "bg-indigo-950/50 text-indigo-300" : "bg-slate-900/90 text-indigo-300/90"}`}>
+                              🌙 夜
+                            </th>
+                          </React.Fragment>
+                        ))}
+                      </tr>
+                    </thead>
+
+                    <tbody className="divide-y divide-slate-800">
+                      {productionPlans.length === 0 ? (
+                        <tr>
+                          <td colSpan={userRole === 'admin' ? 17 : 16} className="text-center py-12 text-slate-500 text-sm">
+                            目前尚無型號資料，請於下方新增型號列
+                          </td>
+                        </tr>
+                      ) : (
+                        productionPlans.map((plan, rowIdx) => {
+                          const modelOutputs = dailyOutputs[plan.id] || {};
+                          const rowSum = prodPlanWeekDays.reduce((acc, day) => {
+                            const dVal = parseFloat(modelOutputs[`${day.dateStr}_日`] || 0);
+                            const nVal = parseFloat(modelOutputs[`${day.dateStr}_夜`] || 0);
+                            return acc + (isNaN(dVal) ? 0 : dVal) + (isNaN(nVal) ? 0 : nVal);
+                          }, 0);
+
+                          return (
+                            <tr
+                              key={plan.id}
+                              draggable={userRole === 'admin' && editingPlanModelId !== plan.id}
+                              onDragStart={(e) => {
+                                e.dataTransfer.setData('text/plain', plan.id);
+                                setDraggedPlanModelId(plan.id);
+                              }}
+                              onDragOver={(e) => e.preventDefault()}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                const fromId = e.dataTransfer.getData('text/plain') || draggedPlanModelId;
+                                moveProdPlanModelToPosition(fromId, plan.id);
+                                setDraggedPlanModelId(null);
+                              }}
+                              className={`${rowIdx % 2 === 0 ? "bg-slate-950" : "bg-slate-900/30"} hover:bg-slate-800/50 transition ${
+                                draggedPlanModelId === plan.id ? "opacity-40 bg-emerald-950/60" : ""
+                              }`}
+                            >
+                              {/* 型號欄位 */}
+                              <td className="p-2.5 border-r border-slate-700 font-bold text-slate-100 bg-slate-900/60">
+                                {editingPlanModelId === plan.id ? (
+                                  <div className="flex items-center space-x-1.5">
+                                    <input
+                                      type="text"
+                                      value={editingPlanModelName}
+                                      onChange={e => setEditingPlanModelName(e.target.value)}
+                                      className="w-full bg-slate-950 border border-emerald-500 text-slate-100 text-sm px-2 py-1 rounded focus:outline-none font-mono"
+                                      autoFocus
+                                    />
+                                    <button
+                                      onClick={() => handleRenameProdPlanModel(plan.id)}
+                                      className="text-emerald-400 hover:text-emerald-300 font-bold px-1.5 text-base"
+                                      title="儲存"
+                                    >
+                                      ✓
+                                    </button>
+                                  </div>
+                                ) : (
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <div className="flex items-center gap-1.5 truncate">
+                                      {userRole === 'admin' && (
+                                        <span
+                                          className="text-slate-500 hover:text-emerald-400 cursor-grab active:cursor-grabbing font-mono text-sm select-none"
+                                          title="按住拖曳可上下調整型號順序"
+                                        >
+                                          ⠿
+                                        </span>
+                                      )}
+                                      <span className="text-base font-mono tracking-wide text-emerald-100 truncate">{plan.model}</span>
+                                    </div>
+                                    {userRole === 'admin' && (
+                                      <div className="flex flex-col text-[10px] leading-none bg-slate-950/80 border border-slate-700/80 rounded px-1 py-0.5 shrink-0">
+                                        <button
+                                          type="button"
+                                          disabled={rowIdx === 0}
+                                          onClick={() => moveProdPlanModelByOffset(plan.id, -1)}
+                                          className={`hover:text-emerald-300 py-0.5 ${rowIdx === 0 ? "opacity-25 cursor-not-allowed" : "text-slate-300"}`}
+                                          title="向上移動"
+                                        >
+                                          ▲
+                                        </button>
+                                        <button
+                                          type="button"
+                                          disabled={rowIdx === productionPlans.length - 1}
+                                          onClick={() => moveProdPlanModelByOffset(plan.id, 1)}
+                                          className={`hover:text-emerald-300 py-0.5 ${rowIdx === productionPlans.length - 1 ? "opacity-25 cursor-not-allowed" : "text-slate-300"}`}
+                                          title="向下移動"
+                                        >
+                                          ▼
+                                        </button>
+                                      </div>
+                                    )}
+                                  </div>
+                                )}
+                              </td>
+
+                              {/* 週日 ~ 週六 日/夜班產出儲存格 */}
+                              {prodPlanWeekDays.map(day => {
+                                const dayVal = modelOutputs[`${day.dateStr}_日`] || "";
+                                const nightVal = modelOutputs[`${day.dateStr}_夜`] || "";
+                                return (
+                                  <React.Fragment key={day.dateStr}>
+                                    <td className={`p-0 border-r border-slate-700 ${day.isToday ? "bg-amber-950/15" : ""}`}>
+                                      {userRole === 'admin' ? (
+                                        <input
+                                          type="text"
+                                          inputMode="decimal"
+                                          value={dayVal}
+                                          onChange={e => handleUpdateDailyOutputCell(plan.id, day.dateStr, "日", e.target.value)}
+                                          placeholder=""
+                                          className="w-full h-full min-h-[48px] px-2 py-2.5 bg-transparent text-right font-mono text-sm font-bold text-amber-100 focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-amber-400 transition"
+                                        />
+                                      ) : (
+                                        <div className="min-h-[48px] px-2 py-2.5 text-right font-mono text-sm font-bold text-amber-100 flex items-center justify-end">
+                                          {dayVal}
+                                        </div>
+                                      )}
+                                    </td>
+                                    <td className={`p-0 border-r border-slate-700 ${day.isToday ? "bg-indigo-950/20" : ""}`}>
+                                      {userRole === 'admin' ? (
+                                        <input
+                                          type="text"
+                                          inputMode="decimal"
+                                          value={nightVal}
+                                          onChange={e => handleUpdateDailyOutputCell(plan.id, day.dateStr, "夜", e.target.value)}
+                                          placeholder=""
+                                          className="w-full h-full min-h-[48px] px-2 py-2.5 bg-transparent text-right font-mono text-sm font-bold text-indigo-100 focus:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-indigo-400 transition"
+                                        />
+                                      ) : (
+                                        <div className="min-h-[48px] px-2 py-2.5 text-right font-mono text-sm font-bold text-indigo-100 flex items-center justify-end">
+                                          {nightVal}
+                                        </div>
+                                      )}
+                                    </td>
+                                  </React.Fragment>
+                                );
+                              })}
+
+                              {/* 單一型號週小計 */}
+                              <td className="p-3 border-r border-slate-700 text-right font-mono font-bold text-amber-300 bg-slate-900/40 text-sm">
+                                {rowSum > 0 ? Number(rowSum.toFixed(2)) : "-"}
+                              </td>
+
+                              {/* 型號編輯 / 刪除按鈕 */}
+                              {userRole === 'admin' && (
+                                <td className="p-2 text-center whitespace-nowrap">
+                                  <button
+                                    onClick={() => {
+                                      setEditingPlanModelId(plan.id);
+                                      setEditingPlanModelName(plan.model);
+                                    }}
+                                    className="text-slate-400 hover:text-blue-300 hover:bg-slate-800 px-2 py-1.5 rounded-lg text-sm transition"
+                                    title="編輯型號名稱"
+                                  >
+                                    ✏️
+                                  </button>
+                                  <button
+                                    onClick={() => handleDeleteProdPlanModel(plan.id, plan.model)}
+                                    className="text-slate-400 hover:text-rose-400 hover:bg-slate-800 px-2 py-1.5 rounded-lg text-sm transition ml-1"
+                                    title="刪除此型號列"
+                                  >
+                                    🗑
+                                  </button>
+                                </td>
+                              )}
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+
+                    {/* 底部日/夜班合計列 */}
+                    {productionPlans.length > 0 && (
+                      <tfoot className="sticky bottom-0 z-10 bg-slate-900 border-t-2 border-slate-600 shadow-lg">
+                        <tr>
+                          <td className="p-3 border-r border-slate-700 font-bold text-slate-300 text-sm">
+                            班別合計
+                          </td>
+                          {prodPlanWeekDays.map(day => {
+                            const dayColSum = productionPlans.reduce((acc, plan) => {
+                              const v = parseFloat((dailyOutputs[plan.id] && dailyOutputs[plan.id][`${day.dateStr}_日`]) || 0);
+                              return acc + (isNaN(v) ? 0 : v);
+                            }, 0);
+                            const nightColSum = productionPlans.reduce((acc, plan) => {
+                              const v = parseFloat((dailyOutputs[plan.id] && dailyOutputs[plan.id][`${day.dateStr}_夜`]) || 0);
+                              return acc + (isNaN(v) ? 0 : v);
+                            }, 0);
+                            return (
+                              <React.Fragment key={day.dateStr}>
+                                <td className={`p-2 border-r border-slate-700 text-right font-mono font-bold text-xs ${day.isToday ? "bg-amber-950/40 text-amber-300" : "text-amber-200"}`}>
+                                  {dayColSum > 0 ? Number(dayColSum.toFixed(2)) : "-"}
+                                </td>
+                                <td className={`p-2 border-r border-slate-700 text-right font-mono font-bold text-xs ${day.isToday ? "bg-indigo-950/50 text-indigo-300" : "text-indigo-200"}`}>
+                                  {nightColSum > 0 ? Number(nightColSum.toFixed(2)) : "-"}
+                                </td>
+                              </React.Fragment>
+                            );
+                          })}
+                          <td className="p-3 border-r border-slate-700 text-right font-mono font-black text-amber-300 text-base">
+                            {(() => {
+                              const grandTotal = productionPlans.reduce((acc, plan) => {
+                                const modelOutputs = dailyOutputs[plan.id] || {};
+                                return acc + prodPlanWeekDays.reduce((dAcc, day) => {
+                                  const dv = parseFloat(modelOutputs[`${day.dateStr}_日`] || 0);
+                                  const nv = parseFloat(modelOutputs[`${day.dateStr}_夜`] || 0);
+                                  return dAcc + (isNaN(dv) ? 0 : dv) + (isNaN(nv) ? 0 : nv);
+                                }, 0);
+                              }, 0);
+                              return grandTotal > 0 ? Number(grandTotal.toFixed(2)) : "-";
+                            })()}
+                          </td>
+                          {userRole === 'admin' && <td className="p-3"></td>}
+                        </tr>
+                      </tfoot>
+                    )}
+                  </table>
+                </div>
+                )}
 
                 {/* 底部：新增型號列 + 關閉按鈕 */}
                 <div className="pt-3 border-t border-slate-800 flex flex-col sm:flex-row items-center justify-between gap-3 shrink-0">
