@@ -29,6 +29,8 @@
   <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
   <!-- Supabase JS Client CDN -->
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+  <!-- SheetJS (xlsx) CDN for Excel Export -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 
   <style>
     ::-webkit-scrollbar { width: 6px; height: 6px; }
@@ -73,7 +75,7 @@
 
     const IconClipboard = () => (
       <svg className="w-4 h-4 mr-1 inline-block" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-        <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1 2-2V6a2 2 0 0 1 2-2h2"></path>
+        <path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"></path>
         <rect x="8" y="2" width="8" height="4" rx="1" ry="1"></rect>
       </svg>
     );
@@ -339,14 +341,12 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       let curDate = targetDate;
       let curShift = targetShiftTime;
 
-      // 輔助判斷：該筆紀錄是否為有效按下「儲存看板」的存檔 (相容舊版無 explicitlySaved 標記但有資料之紀錄)
       const isExplicitlySavedRecord = (rec) => {
         if (!rec || !Array.isArray(rec.machines) || rec.machines.length === 0) return false;
         if (rec.explicitlySaved === false) return false;
         return true;
       };
 
-      // 最多往前追溯 180 個班別 (約 90 天，完整涵蓋跨日、跨週與跨月)
       for (let i = 0; i < 180; i++) {
         if (curShift === "夜") {
           curShift = "日";
@@ -364,7 +364,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         }
       }
 
-      // 若往前 180 班內無資料，退而求其次找所有已按「儲存看板」紀錄中時間最接近且早於目標班別的一筆
       const targetOrder = `${targetDate}_${targetShiftTime === "日" ? "0" : "1"}`;
       const earlierKeys = Object.keys(mapData)
         .filter(k => {
@@ -576,6 +575,11 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         return saved ? JSON.parse(saved) : {};
       });
 
+      // 匯出每日產出 Excel 視窗與日期區間狀態
+      const [showOutputExportModal, setShowOutputExportModal] = useState(false);
+      const [exportOutputStartDate, setExportOutputStartDate] = useState("");
+      const [exportOutputEndDate, setExportOutputEndDate] = useState("");
+
       // 判斷是否有未同步變更
       const isDirty = useMemo(() => {
         if (!savedSnapshot) return false;
@@ -768,7 +772,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
                   setAttendanceMap(shiftData.attendanceMap || {});
                   setSavedSnapshot(JSON.parse(JSON.stringify(shiftData)));
                 } else if (cloudState.schedulesMap) {
-                  // 跨日重新開啟網頁時，若今日當班尚未按儲存看板，自動往前找最近一筆已儲存的班別載入機況與料況
                   const prevSaved = findLatestSavedMachines(selectedDateRef.current, selectedShiftTimeRef.current, cloudState.schedulesMap);
                   if (prevSaved && prevSaved.machines) {
                     setMachines(prev => prev.map(m => {
@@ -938,8 +941,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           if (existingSnap.machines) setMachines(existingSnap.machines);
           setSavedSnapshot(JSON.parse(JSON.stringify({ ...existingSnap, attendanceMap: cleanedAttendance })));
         } else {
-          // 該班別（包含跨日後的新日期班別）尚未按「儲存看板」：
-          // 往前追溯尋找最近一筆有按「儲存看板」的班別，繼承其機況與料況，並清空人員指派
           const prevSaved = findLatestSavedMachines(selectedDate, selectedShiftTime, schedulesMap);
           let inheritedMachines = machines;
 
@@ -1265,6 +1266,139 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           }
         };
         saveDailyOutputsMap(updated);
+      };
+
+      // 開啟匯出每日產出 Excel 視窗，預設帶入目前檢視的週次區間
+      const handleOpenOutputExportModal = () => {
+        if (prodPlanWeekDays.length > 0) {
+          setExportOutputStartDate(prodPlanWeekDays[0].dateStr);
+          setExportOutputEndDate(prodPlanWeekDays[prodPlanWeekDays.length - 1].dateStr);
+        } else {
+          setExportOutputStartDate(todayStr);
+          setExportOutputEndDate(todayStr);
+        }
+        setShowOutputExportModal(true);
+      };
+
+      // 執行匯出每日產出 (日/夜班) Excel 檔案
+      const handleExportDailyOutputExcel = () => {
+        if (!window.XLSX) {
+          showNotice("Excel 匯出套件尚未載入完成，請稍後再試", "error");
+          return;
+        }
+        if (!exportOutputStartDate || !exportOutputEndDate) {
+          showNotice("請選擇開始日期與結束日期", "error");
+          return;
+        }
+        if (exportOutputStartDate > exportOutputEndDate) {
+          showNotice("開始日期不能晚於結束日期", "error");
+          return;
+        }
+
+        const [sy, sm, sd] = exportOutputStartDate.split('-').map(Number);
+        const [ey, em, ed] = exportOutputEndDate.split('-').map(Number);
+        const startD = new Date(sy, sm - 1, sd);
+        const endD = new Date(ey, em - 1, ed);
+        const diffDays = Math.round((endD - startD) / (1000 * 60 * 60 * 24)) + 1;
+
+        if (diffDays > 366) {
+          showNotice("匯出日期區間最多支援 366 天，請縮小區間後再試", "error");
+          return;
+        }
+
+        const weekNames = ["週日", "週一", "週二", "週三", "週四", "週五", "週六"];
+        const dateList = [];
+        for (let i = 0; i < diffDays; i++) {
+          const cur = new Date(startD.getFullYear(), startD.getMonth(), startD.getDate() + i);
+          const dateStr = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, '0')}-${String(cur.getDate()).padStart(2, '0')}`;
+          const mdStr = `${cur.getMonth() + 1}/${cur.getDate()}`;
+          dateList.push({
+            dateStr,
+            label: `${mdStr} (${weekNames[cur.getDay()]})`
+          });
+        }
+
+        // 建立二維陣列資料供 SheetJS 轉換
+        const headerRow1 = ["型號 (KPCS)"];
+        const headerRow2 = [""];
+        dateList.forEach(d => {
+          headerRow1.push(d.label, "");
+          headerRow2.push("日班", "夜班");
+        });
+        headerRow1.push("區間小計");
+        headerRow2.push("");
+
+        const rows = [headerRow1, headerRow2];
+
+        // 每個型號的資料列
+        productionPlans.forEach(plan => {
+          const modelOutputs = dailyOutputs[plan.id] || {};
+          const row = [plan.model];
+          let rowSum = 0;
+          dateList.forEach(d => {
+            const rawD = modelOutputs[`${d.dateStr}_日`];
+            const rawN = modelOutputs[`${d.dateStr}_夜`];
+            const dNum = rawD !== undefined && rawD !== "" ? parseFloat(rawD) : null;
+            const nNum = rawN !== undefined && rawN !== "" ? parseFloat(rawN) : null;
+            row.push(dNum !== null && !isNaN(dNum) ? dNum : "");
+            row.push(nNum !== null && !isNaN(nNum) ? nNum : "");
+            if (dNum !== null && !isNaN(dNum)) rowSum += dNum;
+            if (nNum !== null && !isNaN(nNum)) rowSum += nNum;
+          });
+          row.push(rowSum > 0 ? Number(rowSum.toFixed(2)) : 0);
+          rows.push(row);
+        });
+
+        // 底部合計列
+        const totalRow = ["班別合計"];
+        let grandTotal = 0;
+        dateList.forEach(d => {
+          let dSum = 0;
+          let nSum = 0;
+          productionPlans.forEach(plan => {
+            const modelOutputs = dailyOutputs[plan.id] || {};
+            const dv = parseFloat(modelOutputs[`${d.dateStr}_日`] || 0);
+            const nv = parseFloat(modelOutputs[`${d.dateStr}_夜`] || 0);
+            if (!isNaN(dv)) dSum += dv;
+            if (!isNaN(nv)) nSum += nv;
+          });
+          totalRow.push(dSum > 0 ? Number(dSum.toFixed(2)) : 0);
+          totalRow.push(nSum > 0 ? Number(nSum.toFixed(2)) : 0);
+          grandTotal += dSum + nSum;
+        });
+        totalRow.push(grandTotal > 0 ? Number(grandTotal.toFixed(2)) : 0);
+        rows.push(totalRow);
+
+        const ws = window.XLSX.utils.aoa_to_sheet(rows);
+
+        // 設定合併儲存格 (型號、每個日期跨日/夜兩欄、區間小計)
+        const merges = [
+          { s: { r: 0, c: 0 }, e: { r: 1, c: 0 } },
+          { s: { r: 0, c: 1 + dateList.length * 2 }, e: { r: 1, c: 1 + dateList.length * 2 } }
+        ];
+        dateList.forEach((_, idx) => {
+          merges.push({
+            s: { r: 0, c: 1 + idx * 2 },
+            e: { r: 0, c: 2 + idx * 2 }
+          });
+        });
+        ws['!merges'] = merges;
+
+        // 自動欄寬設定
+        const cols = [{ wch: 16 }];
+        dateList.forEach(() => {
+          cols.push({ wch: 10 }, { wch: 10 });
+        });
+        cols.push({ wch: 14 });
+        ws['!cols'] = cols;
+
+        const wb = window.XLSX.utils.book_new();
+        window.XLSX.utils.book_append_sheet(wb, ws, "每日產出(日夜班)");
+        const fileName = `每日生產產出_${exportOutputStartDate}_至_${exportOutputEndDate}.xlsx`;
+        window.XLSX.writeFile(wb, fileName);
+
+        setShowOutputExportModal(false);
+        showNotice(`已成功匯出 Excel：${fileName}`, "success");
       };
 
       const handleAddProdPlanModel = (e) => {
@@ -1594,7 +1728,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
               };
             });
             
-            // 清除當班正式已存檔標記，讓管理員可自由編輯後再按「儲存看板」
             const shiftKey = `${selectedDate}_${selectedShiftTime}`;
             if (schedulesMap[shiftKey]) {
               const nextMap = {
@@ -1629,7 +1762,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           return;
         }
 
-        // 1. 統計歷史排班記錄 (區分操作員與預備員經驗次數，並給予近期已儲存紀錄額外權重)
         const opFreqMap = {};
         const bkFreqMap = {};
         const sortedHistoryKeys = Object.keys(schedulesMap)
@@ -1638,7 +1770,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
         sortedHistoryKeys.forEach((shiftKey, idx) => {
           const shiftRecord = schedulesMap[shiftKey];
-          // 越近期的排班記錄權重稍高，方便延續慣性同時參考總經驗次數
           const recencyWeight = 1 + (idx / Math.max(sortedHistoryKeys.length, 1)) * 0.5;
           shiftRecord.machines.forEach(m => {
             if (!opFreqMap[m.name]) opFreqMap[m.name] = {};
@@ -1661,14 +1792,12 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           const matchingGroups = validGroups.filter(g =>
             Array.isArray(g.machines) && g.machines.some(gm => machineNames.includes(gm))
           );
-          // 若該機台未設定任何技能分組，則所有人皆具備資格
           if (matchingGroups.length === 0) return true;
           return matchingGroups.some(g =>
             Array.isArray(g.members) && g.members.includes(personName)
           );
         };
 
-        // 計算某位人員在指定機台群組上的歷史經驗分數 (優先對應角色，次要參考另一角色經驗)
         const getHistoryScore = (personName, machineNames, roleType) => {
           let primaryScore = 0;
           let secondaryScore = 0;
@@ -1684,7 +1813,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           return primaryScore * 10 + secondaryScore * 3;
         };
 
-        // 計算某人可勝任的機台數量 (稀缺人才優先保留給專屬機台，避免通用站別把專業機台人員佔走)
         const getPersonFlexibility = (personName) => {
           let count = 0;
           machines.forEach(m => {
@@ -1704,7 +1832,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
 
         let assignCount = 0;
 
-        // 建立待排班單位清單 (將覆捲機一組/二組視為單一共用排班單位)
         const processedMachineIds = new Set();
         const schedulingUnits = [];
 
@@ -1729,7 +1856,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           }
         });
 
-        // 挑選最佳人選函式
         const pickBestCandidate = (machineNames, roleType) => {
           const candidates = availablePool.filter(
             p => !currentAssigned.has(p) && isQualified(p, machineNames)
@@ -1741,12 +1867,10 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             const scoreB = getHistoryScore(b, machineNames, roleType);
             if (Math.abs(scoreB - scoreA) > 0.01) return scoreB - scoreA;
 
-            // 歷史分數相同時：優先使用「技能較專一」的人員，把多能工留給後面其他機台
             const flexA = getPersonFlexibility(a);
             const flexB = getPersonFlexibility(b);
             if (flexA !== flexB) return flexA - flexB;
 
-            // 其次優先指派當班正職人員
             const isDutyA = dutyPresent.includes(a) ? 1 : 0;
             const isDutyB = dutyPresent.includes(b) ? 1 : 0;
             return isDutyB - isDutyA;
@@ -1755,7 +1879,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           return candidates[0];
         };
 
-        // 篩選出處於「正常運轉」的排班單位，並依「合格人數少（難找人）」優先排序
         const activeUnits = schedulingUnits
           .filter(unit => unit.machines.some(m => m.mStatus === "正常運轉"))
           .sort((a, b) => {
@@ -1764,9 +1887,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
             return qualCountA - qualCountB;
           });
 
-        // 第一階段（正常編制）：
-        // 1. 領班 / 羅得B / Kaido / 先導（及覆捲機/折彎機）：正常各排 1 名「操作員」
-        // 2. QC / 極片搬運（出極片）：正常各排 2 人（填入 預備員 與 預備員2）
         activeUnits.forEach(unit => {
           const leadMachine = unit.machines[0];
           const isQcOrMaterial = (leadMachine.name === "QC" || leadMachine.name === "極片搬運");
@@ -1800,8 +1920,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
           }
         });
 
-        // 第二階段（多餘人力安排）：
-        // 若現場仍有多餘出勤人員，優先為 QC / 極片搬運（出極片）安排第 3 人（填入 操作員 欄位）
         activeUnits.forEach(unit => {
           const leadMachine = unit.machines[0];
           const isQcOrMaterial = (leadMachine.name === "QC" || leadMachine.name === "極片搬運");
@@ -1923,7 +2041,6 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         const overtimeCount = supportCheckedCount;
         const actualCount = dutyCheckedCount + supportCheckedCount;
         const isCountedMachine = m => m.type !== "" || m.name === "折彎機";
-        // 正常運轉機台：僅計算「已指派操作員實際生產中」且機況為「正常運轉」的機台
         const running = machines.filter(m => m.mStatus === "正常運轉" && isCountedMachine(m) && Boolean(m.operator && m.operator.trim())).length;
         const down = machines.filter(m => m.mStatus === "設備異常" && isCountedMachine(m)).length;
         const maint = machines.filter(m => m.mStatus === "停機保養" && isCountedMachine(m)).length;
@@ -3272,7 +3389,17 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                     </div>
                   </div>
 
-                  <div className="flex items-center space-x-2">
+                  <div className="flex items-center space-x-2 flex-wrap gap-y-2">
+                    {prodPlanTab === "output" && (
+                      <button
+                        type="button"
+                        onClick={handleOpenOutputExportModal}
+                        className="bg-emerald-700 hover:bg-emerald-600 text-white text-xs px-3 py-1.5 rounded-lg border border-emerald-500 font-bold transition flex items-center gap-1 shadow"
+                        title="選擇日期區間匯出每日產出 Excel (.xlsx)"
+                      >
+                        📥 匯出 Excel
+                      </button>
+                    )}
                     <button
                       onClick={() => shiftProdPlanWeek(-1)}
                       className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg border border-slate-700 font-semibold transition"
@@ -3822,6 +3949,70 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                   </button>
                 </div>
 
+              </div>
+            </div>
+          )}
+
+          {/* 匯出每日產出 Excel 日期區間選擇 Modal */}
+          {showOutputExportModal && (
+            <div className="fixed inset-0 z-[60] bg-black/80 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-emerald-700/60 rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                  <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
+                    📥 匯出每日產出 Excel (.xlsx)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => setShowOutputExportModal(false)}
+                    className="text-slate-400 hover:text-white font-bold"
+                  >
+                    ✕
+                  </button>
+                </div>
+
+                <div className="space-y-3 text-xs">
+                  <p className="text-slate-400 leading-relaxed">
+                    請選擇欲匯出的日期區間，系統將自動產生包含各型號「☀️ 日班」、「🌙 夜班」產出數量、區間小計與班別合計的 Excel 檔案。
+                  </p>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="block font-semibold text-slate-300 mb-1">開始日期</label>
+                      <input
+                        type="date"
+                        value={exportOutputStartDate}
+                        onChange={e => setExportOutputStartDate(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded-lg focus:outline-none focus:border-emerald-500 font-mono"
+                      />
+                    </div>
+                    <div>
+                      <label className="block font-semibold text-slate-300 mb-1">結束日期</label>
+                      <input
+                        type="date"
+                        value={exportOutputEndDate}
+                        onChange={e => setExportOutputEndDate(e.target.value)}
+                        className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded-lg focus:outline-none focus:border-emerald-500 font-mono"
+                      />
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex justify-end space-x-2 pt-3 border-t border-slate-800">
+                  <button
+                    type="button"
+                    onClick={() => setShowOutputExportModal(false)}
+                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-2 rounded-lg text-xs border border-slate-700 font-medium"
+                  >
+                    取消
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleExportDailyOutputExcel}
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white px-5 py-2 rounded-lg text-xs font-bold shadow flex items-center gap-1"
+                  >
+                    📥 下載 Excel 檔
+                  </button>
+                </div>
               </div>
             </div>
           )}
@@ -4638,121 +4829,113 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                       <span className="text-xs font-bold text-slate-300">技能分組清單</span>
                       <button
                         onClick={handleAddGroup}
-                        className="text-[11px] bg-purple-700 hover:bg-purple-600 text-white px-2 py-0.5 rounded font-medium flex items-center transition"
+                        className="text-[11px] bg-purple-700 hover:bg-purple-600 text-white px-2 py-0.5 rounded font-medium flex items-center"
                       >
                         + 新增分組
                       </button>
                     </div>
 
-                    <div className="relative mb-2 shrink-0">
+                    <div className="mb-2 shrink-0">
                       <input
                         type="text"
-                        placeholder="搜尋技能分組..."
+                        placeholder="搜尋組別名稱..."
                         value={groupSearchTerm}
                         onChange={e => setGroupSearchTerm(e.target.value)}
-                        className="w-full bg-slate-900 border border-slate-700 text-slate-200 text-xs rounded pl-7 pr-2 py-1 focus:outline-none focus:border-purple-500 placeholder-slate-500"
+                        className="w-full bg-slate-900 border border-slate-700 text-slate-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-purple-500 placeholder-slate-500"
                       />
-                      <div className="absolute left-2 top-1.5 text-slate-500">
-                        <IconSearch />
-                      </div>
                     </div>
 
                     <div className="flex-1 overflow-y-auto space-y-1.5 pr-1 min-h-0">
                       {filteredSkillGroups.length === 0 ? (
                         <div className="text-center py-6 text-slate-500 text-xs">
-                          無符合分組
+                          找不到符合的分組
                         </div>
                       ) : (
-                        filteredSkillGroups.map(group => {
-                          const isSelected = selectedGroupId === group.id;
-                          return (
-                            <div
-                              key={group.id}
-                              onClick={() => setSelectedGroupId(group.id)}
-                              className={`p-2.5 rounded-lg border text-xs cursor-pointer transition flex items-center justify-between ${
-                                isSelected
-                                  ? "bg-purple-950/80 border-purple-500 text-purple-100 font-bold shadow"
-                                  : "bg-slate-900/60 border-slate-800 text-slate-300 hover:bg-slate-800"
-                              }`}
-                            >
-                              <div className="truncate mr-2">
-                                <div className="truncate">{group.name}</div>
-                                <div className="text-[10px] text-slate-500 font-normal mt-0.5">
-                                  機台:{group.machines ? group.machines.length : 0} | 人員:{group.members ? group.members.length : 0}
-                                </div>
+                        filteredSkillGroups.map(g => (
+                          <div
+                            key={g.id}
+                            onClick={() => setSelectedGroupId(g.id)}
+                            className={`p-2 rounded-lg text-xs cursor-pointer border transition flex items-center justify-between ${
+                              selectedGroupId === g.id
+                                ? "bg-purple-900/60 border-purple-500 text-purple-100 font-bold"
+                                : "bg-slate-900 border-slate-800 text-slate-300 hover:bg-slate-800"
+                            }`}
+                          >
+                            <div className="truncate flex-1">
+                              <div>{g.name}</div>
+                              <div className="text-[10px] text-slate-400 font-normal mt-0.5">
+                                {Array.isArray(g.machines) ? g.machines.length : 0} 台機台 | {Array.isArray(g.members) ? g.members.length : 0} 位人員
                               </div>
-                              {isSelected && (
-                                <button
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleDeleteGroup(group.id);
-                                  }}
-                                  className="text-slate-500 hover:text-red-400 p-1"
-                                  title="刪除此分組"
-                                >
-                                  🗑
-                                </button>
-                              )}
                             </div>
-                          );
-                        })
+                            <button
+                              onClick={e => {
+                                e.stopPropagation();
+                                handleDeleteGroup(g.id);
+                              }}
+                              className="text-slate-500 hover:text-red-400 p-1 rounded font-bold text-xs ml-1 shrink-0"
+                              title="刪除分組"
+                            >
+                              ✕
+                            </button>
+                          </div>
+                        ))
                       )}
                     </div>
                   </div>
 
-                  <div className="md:col-span-2 bg-slate-950/80 border border-slate-800 rounded-lg p-4 flex flex-col min-h-0 overflow-hidden">
+                  <div className="md:col-span-2 bg-slate-950/60 border border-slate-800 rounded-lg p-3.5 flex flex-col min-h-0 overflow-y-auto">
                     {(() => {
-                      const currentList = Array.isArray(skillGroups) && skillGroups.length > 0 ? skillGroups : DEFAULT_SKILL_GROUPS;
-                      const activeGroup = currentList.find(g => g.id === selectedGroupId) || currentList[0];
-                      if (!activeGroup) {
+                      const validList = Array.isArray(skillGroups) && skillGroups.length > 0 ? skillGroups : DEFAULT_SKILL_GROUPS;
+                      const currentGroup = validList.find(g => g.id === selectedGroupId) || validList[0];
+
+                      if (!currentGroup) {
                         return (
-                          <div className="flex-1 flex flex-col items-center justify-center text-slate-400 text-xs py-10">
-                            請點選左側技能分組或新增分組以進行設定
+                          <div className="flex-1 flex items-center justify-center text-slate-500 text-xs">
+                            請從左側選擇或新增一個分組進行設定
                           </div>
                         );
                       }
 
-                      const activeMachines = Array.isArray(activeGroup.machines) ? activeGroup.machines : [];
-                      const activeMembers = Array.isArray(activeGroup.members) ? activeGroup.members : [];
-
                       return (
-                        <div className="flex-1 flex flex-col min-h-0 space-y-3 overflow-y-auto pr-1">
+                        <div className="space-y-4">
                           <div>
-                            <label className="block text-xs font-bold text-slate-300 mb-1">分組名稱</label>
+                            <label className="block text-xs font-semibold text-slate-400 mb-1">1. 分組名稱</label>
                             <input
                               type="text"
-                              value={activeGroup.name || ""}
-                              onChange={e => handleUpdateGroupName(activeGroup.id, e.target.value)}
-                              className="w-full bg-slate-900 border border-slate-700 text-slate-100 text-xs p-2 rounded focus:outline-none focus:border-purple-500 font-bold"
+                              value={currentGroup.name}
+                              onChange={e => handleUpdateGroupName(currentGroup.id, e.target.value)}
+                              className="w-full bg-slate-900 border border-slate-700 text-slate-100 text-xs px-2.5 py-1.5 rounded-md focus:outline-none focus:border-purple-500 font-bold"
                             />
                           </div>
 
                           <div>
                             <div className="flex items-center justify-between mb-1.5">
-                              <span className="text-xs font-bold text-blue-300 flex items-center gap-1">
-                                ⚙ 1. 涵蓋機台 ({activeMachines.length} 台)
+                              <label className="text-xs font-semibold text-slate-400">
+                                2. 涵蓋機台 (勾選此組人員具備操作資格的機台)
+                              </label>
+                              <span className="text-[11px] text-purple-300 font-mono">
+                                已選: {Array.isArray(currentGroup.machines) ? currentGroup.machines.length : 0} 台
                               </span>
-                              <span className="text-[10px] text-slate-400">(勾選屬於此分組的機台)</span>
                             </div>
-                            <div className="grid grid-cols-4 sm:grid-cols-6 gap-1 bg-slate-900/60 p-2 rounded border border-slate-800 max-h-36 overflow-y-auto">
+                            <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-40 overflow-y-auto p-2 bg-slate-900/60 rounded border border-slate-800">
                               {machines.map(m => {
-                                const isChecked = activeMachines.includes(m.name);
+                                const isChecked = Array.isArray(currentGroup.machines) && currentGroup.machines.includes(m.name);
                                 return (
                                   <label
                                     key={m.id}
-                                    className={`flex items-center justify-between p-1 rounded text-[11px] cursor-pointer border transition select-none ${
+                                    className={`flex items-center space-x-1.5 px-2 py-1 rounded text-[11px] cursor-pointer border select-none transition ${
                                       isChecked
-                                        ? "bg-blue-950 border-blue-700 text-blue-200 font-medium"
-                                        : "bg-slate-950/60 border-slate-800/80 text-slate-500 opacity-70"
+                                        ? "bg-purple-900/70 border-purple-500 text-purple-100 font-semibold"
+                                        : "bg-slate-950 border-slate-800 text-slate-400 hover:bg-slate-800"
                                     }`}
                                   >
-                                    <span className="truncate">{m.name}</span>
                                     <input
                                       type="checkbox"
                                       checked={isChecked}
-                                      onChange={() => handleToggleMachineInGroup(activeGroup.id, m.name)}
-                                      className="rounded border-blue-600 text-blue-600 focus:ring-blue-500 w-3 h-3 bg-slate-900 cursor-pointer"
+                                      onChange={() => handleToggleMachineInGroup(currentGroup.id, m.name)}
+                                      className="rounded border-purple-600 text-purple-600 w-3 h-3 bg-slate-900 cursor-pointer shrink-0"
                                     />
+                                    <span className="truncate">{m.name}</span>
                                   </label>
                                 );
                               })}
@@ -4761,48 +4944,48 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
 
                           <div>
                             <div className="flex items-center justify-between mb-1.5">
-                              <span className="text-xs font-bold text-purple-300 flex items-center gap-1">
-                                👤 2. 具備此分組操機資格之人員 ({activeMembers.length} 人)
+                              <label className="text-xs font-semibold text-slate-400">
+                                3. 合格操作人員名單 (從人員名單中勾選)
+                              </label>
+                              <span className="text-[11px] text-emerald-300 font-mono">
+                                已選: {Array.isArray(currentGroup.members) ? currentGroup.members.length : 0} 人
                               </span>
-                              <span className="text-[10px] text-slate-400">(勾選允許操作此組機台的人員)</span>
                             </div>
 
-                            <div className="space-y-3 bg-slate-900/60 p-2.5 rounded border border-slate-800 max-h-56 overflow-y-auto">
-                              {[
-                                { shift: "S1", title: "S1班別名單", color: "text-amber-400", pool: squadRosters.S1 || INITIAL_OPERATORS_POOL_S1 },
-                                { shift: "S2", title: "S2班別名單", color: "text-blue-400", pool: squadRosters.S2 || INITIAL_OPERATORS_POOL_S2 },
-                                { shift: "S3", title: "S3班別名單", color: "text-emerald-400", pool: squadRosters.S3 || INITIAL_OPERATORS_POOL_S3 },
-                                { shift: "S4", title: "S4班別名單", color: "text-purple-400", pool: squadRosters.S4 || INITIAL_OPERATORS_POOL_S4 }
-                              ].map(({ shift, title, color, pool }) => (
-                                <div key={shift}>
-                                  <div className={`text-[10px] font-bold mb-1 border-b border-slate-800 pb-0.5 ${color}`}>
-                                    {title} ({shift === currentShift ? '⭐ 當班' : shift === categorizedPersonnel.supportSquad ? '🤝 支援' : '一般'})
-                                  </div>
-                                  <div className="grid grid-cols-3 sm:grid-cols-4 gap-1">
-                                    {(Array.isArray(pool) ? pool : []).map(p => {
-                                      const isChecked = activeMembers.includes(p);
+                            <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-52 overflow-y-auto p-2 bg-slate-900/60 rounded border border-slate-800">
+                              {['S1', 'S2', 'S3', 'S4'].map(sq => {
+                                const members = squadRosters[sq] || [];
+                                if (members.length === 0) return null;
+                                return (
+                                  <React.Fragment key={sq}>
+                                    <div className="col-span-3 sm:col-span-4 text-[10px] font-bold text-slate-500 pt-1 border-b border-slate-800/80 mb-0.5 flex items-center gap-1">
+                                      <span className="w-1.5 h-1.5 rounded-full bg-slate-400"></span>
+                                      {sq} 班人員
+                                    </div>
+                                    {members.map(person => {
+                                      const isChecked = Array.isArray(currentGroup.members) && currentGroup.members.includes(person);
                                       return (
                                         <label
-                                          key={p}
-                                          className={`flex items-center justify-between p-1 rounded text-[11px] cursor-pointer border transition select-none ${
+                                          key={`${sq}-${person}`}
+                                          className={`flex items-center space-x-1.5 px-2 py-1 rounded text-[11px] cursor-pointer border select-none transition ${
                                             isChecked
-                                              ? "bg-purple-950 border-purple-700 text-purple-100 font-medium"
-                                              : "bg-slate-950/60 border-slate-800/80 text-slate-500 opacity-70"
+                                              ? "bg-emerald-950/70 border-emerald-500 text-emerald-100 font-semibold"
+                                              : "bg-slate-950 border-slate-800 text-slate-400 hover:bg-slate-800"
                                           }`}
                                         >
-                                          <span>{p}</span>
                                           <input
                                             type="checkbox"
                                             checked={isChecked}
-                                            onChange={() => handleToggleMemberInGroup(activeGroup.id, p)}
-                                            className="rounded border-purple-600 text-purple-600 focus:ring-purple-500 w-3 h-3 bg-slate-900 cursor-pointer"
+                                            onChange={() => handleToggleMemberInGroup(currentGroup.id, person)}
+                                            className="rounded border-emerald-600 text-emerald-600 w-3 h-3 bg-slate-900 cursor-pointer shrink-0"
                                           />
+                                          <span className="truncate">{person}</span>
                                         </label>
                                       );
                                     })}
-                                  </div>
-                                </div>
-                              ))}
+                                  </React.Fragment>
+                                );
+                              })}
                             </div>
                           </div>
                         </div>
@@ -4813,25 +4996,27 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
 
                 <div className="pt-3 border-t border-slate-800 flex justify-end shrink-0">
                   <button
+                    type="button"
                     onClick={() => setShowGroupModal(false)}
-                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-5 py-2 rounded-lg border border-slate-700 font-semibold shadow"
+                    className="bg-purple-700 hover:bg-purple-600 text-white text-xs px-5 py-1.5 rounded-lg font-semibold shadow"
                   >
-                    完成關閉
+                    完成設定
                   </button>
                 </div>
+
               </div>
             </div>
           )}
 
-          {/* Machine / Material Status Selection & Management Modal */}
+          {/* Status Option Selection & Management Modal */}
           {statusModal.open && (
-            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4">
+            <div className="fixed inset-0 z-50 bg-black/70 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-md w-full p-5 shadow-2xl">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                   <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                    ⚙️ 選擇{statusModal.type === "mStatus" ? "機況" : "料況"}狀態
+                    {statusModal.type === "mStatus" ? "⚙️ 選擇 / 管理機況" : "📦 選擇 / 管理料況"}
                   </h3>
-                  <button
+                  <button 
                     onClick={() => {
                       setStatusModal({ open: false, machineId: null, type: null });
                       setIsManagingStatuses(false);
@@ -4842,227 +5027,203 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                   </button>
                 </div>
 
-                <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                  {(statusModal.type === "mStatus" ? mStatusOptions : matStatusOptions).map((opt, idx, arr) => (
-                    <div 
-                      key={opt.id} 
-                      draggable={userRole === 'admin'}
-                      onDragStart={(e) => {
-                        e.dataTransfer.setData('text/plain', opt.id);
-                        setDraggedStatusId(opt.id);
-                      }}
-                      onDragOver={(e) => e.preventDefault()}
-                      onDrop={(e) => {
-                        e.preventDefault();
-                        const fromId = e.dataTransfer.getData('text/plain') || draggedStatusId;
-                        moveStatusOptionToPosition(statusModal.type, fromId, opt.id);
-                        setDraggedStatusId(null);
-                      }}
-                      className={`flex items-center justify-between space-x-2 transition ${
-                        draggedStatusId === opt.id ? 'opacity-30 bg-blue-900/40 rounded' : ''
-                      }`}
-                    >
-                      {userRole === 'admin' && (
-                        <span 
-                          className="text-slate-500 hover:text-slate-200 cursor-grab active:cursor-grabbing font-mono text-xs px-1 select-none" 
-                          title="按住滑鼠左鍵可直接拖曳調整順序"
-                        >
-                          ⠿
-                        </span>
-                      )}
-
-                      {isManagingStatuses && editingStatusId === opt.id ? (
-                        <div className="flex items-center space-x-1.5 flex-1">
-                          <input
-                            type="text"
-                            value={editingStatusLabel}
-                            onChange={e => setEditingStatusLabel(e.target.value)}
-                            className="bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2 py-1 rounded flex-1 focus:outline-none"
-                          />
+                <div className="py-4 space-y-3">
+                  {!isManagingStatuses ? (
+                    <>
+                      <div className="grid grid-cols-2 gap-2 max-h-60 overflow-y-auto pr-1">
+                        {statusModal.type === "matStatus" && (
                           <button
-                            onClick={() => handleSaveEditedStatusLabel(statusModal.type, opt.id)}
-                            className="bg-emerald-600 text-white text-[11px] px-2 py-1 rounded font-bold"
+                            onClick={() => handleSelectStatusFromModal("")}
+                            className="p-2.5 rounded-lg border text-xs font-semibold text-left transition bg-slate-800 text-slate-400 border-slate-700 hover:bg-slate-700 hover:text-slate-200"
                           >
-                            儲存
+                            (清除/無料況)
                           </button>
+                        )}
+                        {(statusModal.type === "mStatus" ? mStatusOptions : matStatusOptions).map(opt => (
                           <button
-                            onClick={() => setEditingStatusId(null)}
-                            className="bg-slate-800 text-slate-400 text-[11px] px-2 py-1 rounded"
+                            key={opt.id}
+                            onClick={() => handleSelectStatusFromModal(opt.label)}
+                            className={`p-2.5 rounded-lg border text-xs font-semibold text-left transition flex items-center ${opt.color}`}
                           >
-                            取消
+                            {statusModal.type === "mStatus" && (
+                              <span className={`w-2 h-2 rounded-full mr-2 shrink-0 ${opt.badge || 'bg-slate-400'}`}></span>
+                            )}
+                            <span className="truncate">{opt.label}</span>
                           </button>
-                        </div>
-                      ) : (
+                        ))}
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-800 flex justify-between items-center text-xs">
+                        <span className="text-slate-400">找不到需要的狀態？</span>
                         <button
-                          onClick={() => handleSelectStatusFromModal(opt.label)}
-                          className={`flex-1 p-2 rounded text-xs font-bold text-left flex items-center justify-between border transition ${opt.color}`}
+                          onClick={() => setIsManagingStatuses(true)}
+                          className="text-blue-400 hover:underline font-medium"
                         >
-                          <span className="flex items-center gap-1.5">
-                            {opt.badge && <span className={`w-2 h-2 rounded-full ${opt.badge}`}></span>}
-                            {opt.label}
-                          </span>
-                          <span className="text-[10px] opacity-70">套用</span>
-                        </button>
-                      )}
-
-                      {userRole === 'admin' && (
-                        <div className="flex items-center space-x-1 shrink-0">
-                          <div className="flex flex-col text-[10px] bg-slate-800 rounded border border-slate-700 p-0.5">
-                            <button
-                              disabled={idx === 0}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                moveStatusOption(statusModal.type, opt.id, -1);
-                              }}
-                              className={`px-1 hover:text-blue-400 font-bold ${idx === 0 ? 'opacity-30 cursor-not-allowed' : 'text-slate-300'}`}
-                              title="向上移動"
-                            >
-                              ▲
-                            </button>
-                            <button
-                              disabled={idx === arr.length - 1}
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                moveStatusOption(statusModal.type, opt.id, 1);
-                              }}
-                              className={`px-1 hover:text-blue-400 font-bold ${idx === arr.length - 1 ? 'opacity-30 cursor-not-allowed' : 'text-slate-300'}`}
-                              title="向下移動"
-                            >
-                              ▼
-                            </button>
-                          </div>
-
-                          {isManagingStatuses && (
-                            <>
-                              <button
-                                onClick={() => {
-                                  setEditingStatusId(opt.id);
-                                  setEditingStatusLabel(opt.label);
-                                }}
-                                className="p-1.5 bg-slate-800 hover:bg-slate-700 text-slate-300 rounded text-xs"
-                                title="編輯名稱"
-                              >
-                                ✏️
-                              </button>
-                              <button
-                                onClick={() => handleDeleteStatusOption(statusModal.type, opt.id, opt.label)}
-                                className="p-1.5 bg-slate-800 hover:bg-rose-950 text-rose-400 rounded text-xs"
-                                title="刪除狀態"
-                              >
-                                🗑
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      )}
-                    </div>
-                  ))}
-                </div>
-
-                {userRole === 'admin' && (
-                  <div className="pt-2 border-t border-slate-800 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <button
-                        onClick={() => setIsManagingStatuses(!isManagingStatuses)}
-                        className="text-xs text-blue-400 hover:underline font-medium"
-                      >
-                        {isManagingStatuses ? "✓ 完成選項管理" : "⚙ 管理/編輯狀態選項"}
-                      </button>
-                    </div>
-
-                    {isManagingStatuses && (
-                      <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 space-y-2">
-                        <div className="text-xs font-bold text-slate-300">➕ 新增{statusModal.type === "mStatus" ? "機況" : "料況"}選項</div>
-                        <input
-                          type="text"
-                          placeholder="輸入新狀態名稱 (例如: P60A, M20B, 待包材...)"
-                          value={newStatusForm.label}
-                          onChange={e => setNewStatusForm({ ...newStatusForm, label: e.target.value })}
-                          className="w-full bg-slate-900 border border-slate-700 text-slate-100 text-xs px-2.5 py-1.5 rounded focus:outline-none"
-                        />
-                        <div>
-                          <div className="flex items-center justify-between mb-1">
-                            <label className="block text-[10px] text-slate-400">選擇色彩主題 ({COLOR_THEMES.length} 種顏色)</label>
-                            <span className="text-[10px] text-blue-400 font-mono">
-                              已選擇: {COLOR_THEMES[newStatusForm.colorIndex]?.label || ''}
-                            </span>
-                          </div>
-                          <div className="grid grid-cols-3 sm:grid-cols-4 gap-1.5 max-h-40 overflow-y-auto p-1 bg-slate-900/60 rounded border border-slate-800/80">
-                            {COLOR_THEMES.map((theme, idx) => (
-                              <button
-                                key={idx}
-                                type="button"
-                                onClick={() => setNewStatusForm({ ...newStatusForm, colorIndex: idx })}
-                                className={`p-1.5 text-[10px] rounded border text-center font-medium truncate transition ${theme.color} ${
-                                  newStatusForm.colorIndex === idx ? "ring-2 ring-white scale-105 shadow-lg" : "opacity-85 hover:opacity-100"
-                                }`}
-                              >
-                                {theme.label.split(' ')[0]}
-                              </button>
-                            ))}
-                          </div>
-                        </div>
-                        <button
-                          onClick={() => handleCreateStatusOption(statusModal.type)}
-                          className="w-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold py-1.5 rounded shadow mt-1"
-                        >
-                          確定新增項目
+                          ⚙️ 管理/新增選項
                         </button>
                       </div>
-                    )}
-                  </div>
-                )}
+                    </>
+                  ) : (
+                    <div className="space-y-3">
+                      <div className="bg-slate-950 p-3 rounded-lg border border-slate-800 space-y-2.5">
+                        <div className="text-xs font-bold text-slate-300">
+                          ➕ 新增{statusModal.type === "mStatus" ? "機況" : "料況"}選項
+                        </div>
+                        <input
+                          type="text"
+                          placeholder="輸入狀態名稱..."
+                          value={newStatusForm.label}
+                          onChange={e => setNewStatusForm({ ...newStatusForm, label: e.target.value })}
+                          className="w-full bg-slate-900 border border-slate-700 text-slate-200 text-xs px-2.5 py-1.5 rounded focus:outline-none focus:border-blue-500"
+                        />
+                        <div className="grid grid-cols-6 sm:grid-cols-8 gap-1.5 max-h-24 overflow-y-auto pr-1">
+                          {COLOR_THEMES.map((theme, idx) => (
+                            <button
+                              key={idx}
+                              type="button"
+                              onClick={() => setNewStatusForm({ ...newStatusForm, colorIndex: idx })}
+                              className={`h-6 rounded border text-[9px] font-bold transition flex items-center justify-center ${theme.color} ${
+                                newStatusForm.colorIndex === idx ? "ring-2 ring-white scale-110 z-10" : "opacity-60 hover:opacity-100"
+                              }`}
+                              title={theme.label}
+                            >
+                              {newStatusForm.colorIndex === idx ? "✓" : ""}
+                            </button>
+                          ))}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleCreateStatusOption(statusModal.type)}
+                          className="w-full bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold py-1.5 rounded shadow"
+                        >
+                          新增此選項
+                        </button>
+                      </div>
 
-                <div className="pt-2 border-t border-slate-800 flex justify-end">
-                  <button
-                    onClick={() => {
-                      setStatusModal({ open: false, machineId: null, type: null });
-                      setIsManagingStatuses(false);
-                    }}
-                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-1.5 rounded text-xs border border-slate-700"
-                  >
-                    關閉
-                  </button>
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                        <div className="text-xs font-semibold text-slate-400">現有選項 (按住 ⠿ 可拖曳排序):</div>
+                        {(statusModal.type === "mStatus" ? mStatusOptions : matStatusOptions).map(opt => (
+                          <div 
+                            key={opt.id} 
+                            draggable={editingStatusId !== opt.id}
+                            onDragStart={(e) => {
+                              e.dataTransfer.setData('text/plain', opt.id);
+                              setDraggedStatusId(opt.id);
+                            }}
+                            onDragOver={(e) => e.preventDefault()}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              const fromId = e.dataTransfer.getData('text/plain') || draggedStatusId;
+                              moveStatusOptionToPosition(statusModal.type, fromId, opt.id);
+                              setDraggedStatusId(null);
+                            }}
+                            className={`flex items-center justify-between bg-slate-950 p-1.5 rounded border border-slate-800 text-xs transition ${
+                              draggedStatusId === opt.id ? "opacity-30 border-blue-500" : ""
+                            }`}
+                          >
+                            <div className="flex items-center space-x-1.5 flex-1">
+                              <span 
+                                className="text-slate-500 hover:text-blue-400 font-mono text-xs cursor-grab active:cursor-grabbing px-0.5 select-none" 
+                                title="按住拖曳調整順序"
+                              >
+                                ⠿
+                              </span>
+                              <div className="flex flex-col text-[8px] leading-tight text-slate-400">
+                                <button onClick={() => moveStatusOption(statusModal.type, opt.id, -1)} className="hover:text-blue-400 font-bold" title="向上移動">▲</button>
+                                <button onClick={() => moveStatusOption(statusModal.type, opt.id, 1)} className="hover:text-blue-400 font-bold" title="向下移動">▼</button>
+                              </div>
+
+                              {editingStatusId === opt.id ? (
+                                <input
+                                  type="text"
+                                  value={editingStatusLabel}
+                                  onChange={e => setEditingStatusLabel(e.target.value)}
+                                  className="bg-slate-900 border border-blue-500 text-slate-100 text-xs px-1.5 py-0.5 rounded flex-1"
+                                  autoFocus
+                                />
+                              ) : (
+                                <span className={`px-2 py-0.5 rounded border text-[11px] font-semibold truncate ${opt.color}`}>
+                                  {opt.label}
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="flex items-center space-x-1 ml-2 shrink-0">
+                              {editingStatusId === opt.id ? (
+                                <button
+                                  onClick={() => handleSaveEditedStatusLabel(statusModal.type, opt.id)}
+                                  className="text-emerald-400 hover:text-emerald-300 font-bold px-1.5"
+                                >
+                                  儲存
+                                </button>
+                              ) : (
+                                <button
+                                  onClick={() => {
+                                    setEditingStatusId(opt.id);
+                                    setEditingStatusLabel(opt.label);
+                                  }}
+                                  className="text-slate-400 hover:text-blue-300 px-1"
+                                >
+                                  編輯
+                                </button>
+                              )}
+                              <button
+                                onClick={() => handleDeleteStatusOption(statusModal.type, opt.id, opt.label)}
+                                className="text-slate-500 hover:text-red-400 px-1"
+                              >
+                                刪除
+                              </button>
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-800 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => setIsManagingStatuses(false)}
+                          className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-4 py-1.5 rounded border border-slate-700"
+                        >
+                          返回選擇
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
           )}
 
-          {/* Export Report Modal */}
+          {/* Export Shift Summary Modal */}
           {showExportModal && (
             <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-xl w-full p-5 shadow-2xl space-y-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full p-5 shadow-2xl space-y-4">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-800">
                   <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                    📋 匯出現場排班動態報告
+                    <IconClipboard /> 匯出排班概況 (LINE / 簡報)
                   </h3>
-                  <button onClick={() => setShowExportModal(false)} className="text-slate-400 hover:text-white font-bold">
-                    ✕
-                  </button>
+                  <button onClick={() => setShowExportModal(false)} className="text-slate-400 hover:text-white font-bold">✕</button>
                 </div>
 
                 <textarea
                   readOnly
                   value={generateReportText()}
-                  className="w-full h-64 bg-slate-950 border border-slate-800 text-slate-200 font-mono text-xs p-3 rounded-lg focus:outline-none leading-relaxed"
+                  className="w-full h-72 bg-slate-950 border border-slate-800 text-slate-200 font-mono text-xs p-3 rounded-lg focus:outline-none"
                 />
 
-                <div className="flex justify-between items-center pt-2 border-t border-slate-800">
-                  <span className="text-[11px] text-slate-400">💡 點擊下方按鈕可快速複製文字至 LINE 或交接紀錄</span>
-                  <div className="flex space-x-2">
-                    <button
-                      onClick={handleCopyToClipboard}
-                      className="bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold px-4 py-1.5 rounded shadow flex items-center gap-1"
-                    >
-                      <IconClipboard /> 複製會報文字
-                    </button>
-                    <button
-                      onClick={() => setShowExportModal(false)}
-                      className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-4 py-1.5 rounded border border-slate-700"
-                    >
-                      關閉
-                    </button>
-                  </div>
+                <div className="flex justify-end space-x-2 pt-2 border-t border-slate-800">
+                  <button
+                    onClick={() => setShowExportModal(false)}
+                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3.5 py-1.5 rounded text-xs border border-slate-700"
+                  >
+                    關閉
+                  </button>
+                  <button
+                    onClick={handleCopyToClipboard}
+                    className="bg-emerald-600 hover:bg-emerald-500 text-white px-4 py-1.5 rounded text-xs font-semibold shadow"
+                  >
+                    📋 複製全文
+                  </button>
                 </div>
               </div>
             </div>
@@ -5073,338 +5234,157 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
             <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4">
                 <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                  <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                    ➕ 新增設備機台
+                  <h3 className="text-base font-bold text-slate-100">
+                    {isManagingTypes ? "⚙️ 管理機台類型" : "➕ 新增機台"}
                   </h3>
-                  <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-white font-bold">
-                    ✕
-                  </button>
+                  <button onClick={() => setShowAddModal(false)} className="text-slate-400 hover:text-white font-bold">✕</button>
                 </div>
 
-                <form onSubmit={handleCreateMachine} className="space-y-3">
-                  <div>
-                    <div className="flex items-center justify-between mb-1">
-                      <label className="text-xs font-bold text-slate-300">機台類型</label>
-                      <button
-                        type="button"
-                        onClick={() => setIsManagingTypes(!isManagingTypes)}
-                        className="text-[10px] text-blue-400 hover:underline"
-                      >
-                        {isManagingTypes ? "✓ 完成類型管理" : "⚙️ 管理機台類型"}
-                      </button>
-                    </div>
-
-                    {isManagingTypes ? (
-                      <div className="bg-slate-950 p-2.5 rounded-lg border border-slate-800 space-y-2">
-                        <div className="space-y-1 max-h-28 overflow-y-auto pr-1">
-                          {machineTypes.map((t, idx) => (
-                            <div key={idx} className="flex items-center justify-between space-x-1 text-xs">
-                              {editingTypeIndex === idx ? (
-                                <div className="flex items-center space-x-1 flex-1">
-                                  <input
-                                    type="text"
-                                    value={editingTypeValue}
-                                    onChange={e => setEditingTypeValue(e.target.value)}
-                                    className="bg-slate-900 border border-slate-700 text-slate-100 px-2 py-0.5 rounded text-xs flex-1"
-                                  />
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (!editingTypeValue.trim()) return;
-                                      const updated = [...machineTypes];
-                                      updated[idx] = editingTypeValue.trim();
-                                      setMachineTypes(updated);
-                                      pushToSupabase({ machineTypes: updated });
-                                      setEditingTypeIndex(null);
-                                    }}
-                                    className="bg-emerald-600 text-white px-2 py-0.5 rounded text-[10px] font-bold"
-                                  >
-                                    儲存
-                                  </button>
-                                </div>
-                              ) : (
-                                <span className="text-slate-200">{t}</span>
-                              )}
-                              <div className="flex items-center space-x-1">
-                                {editingTypeIndex !== idx && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      setEditingTypeIndex(idx);
-                                      setEditingTypeValue(t);
-                                    }}
-                                    className="text-slate-400 hover:text-white text-[10px]"
-                                  >
-                                    ✏️
-                                  </button>
-                                )}
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    const updated = machineTypes.filter((_, i) => i !== idx);
-                                    setMachineTypes(updated);
-                                    pushToSupabase({ machineTypes: updated });
-                                  }}
-                                  className="text-rose-400 hover:text-rose-200 text-[10px]"
-                                >
-                                  🗑
-                                </button>
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-
-                        <div className="flex items-center space-x-1.5 pt-1 border-t border-slate-800">
-                          <input
-                            type="text"
-                            placeholder="新類型名稱..."
-                            value={newTypeName}
-                            onChange={e => setNewTypeName(e.target.value)}
-                            className="bg-slate-900 border border-slate-700 text-slate-100 text-xs px-2 py-1 rounded flex-1 focus:outline-none"
-                          />
-                          <button
-                            type="button"
-                            onClick={() => {
-                              if (!newTypeName.trim()) return;
-                              const updated = [...machineTypes, newTypeName.trim()];
-                              setMachineTypes(updated);
-                              pushToSupabase({ machineTypes: updated });
-                              setNewTypeName("");
-                            }}
-                            className="bg-blue-600 hover:bg-blue-500 text-white text-[11px] font-bold px-2.5 py-1 rounded shadow"
-                          >
-                            新增類型
-                          </button>
-                        </div>
+                {!isManagingTypes ? (
+                  <form onSubmit={handleCreateMachine} className="space-y-3 text-xs">
+                    <div>
+                      <div className="flex items-center justify-between mb-1">
+                        <label className="text-slate-400 font-semibold">機台類型</label>
+                        <button
+                          type="button"
+                          onClick={() => setIsManagingTypes(true)}
+                          className="text-blue-400 hover:underline text-[11px]"
+                        >
+                          管理類型清單
+                        </button>
                       </div>
-                    ) : (
                       <select
                         value={newMachine.type}
                         onChange={e => setNewMachine({ ...newMachine, type: e.target.value })}
-                        className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded focus:outline-none"
+                        className="w-full bg-slate-950 border border-slate-700 text-slate-100 px-2.5 py-2 rounded focus:outline-none"
                       >
-                        <option value="">(無類型 / 通用)</option>
+                        <option value="">(通用 / 無特定類型)</option>
                         {machineTypes.map(t => (
                           <option key={t} value={t}>{t}</option>
                         ))}
                       </select>
-                    )}
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">機台名稱 / 編號</label>
-                    <input
-                      type="text"
-                      required
-                      placeholder="例如：W46、RW20..."
-                      value={newMachine.name}
-                      onChange={e => setNewMachine({ ...newMachine, name: e.target.value })}
-                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded focus:outline-none focus:border-blue-500"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">初始機況</label>
-                    <select
-                      value={newMachine.mStatus}
-                      onChange={e => setNewMachine({ ...newMachine, mStatus: e.target.value })}
-                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded focus:outline-none"
-                    >
-                      {mStatusOptions.map(o => (
-                        <option key={o.id} value={o.label}>{o.label}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-bold text-slate-300 mb-1">初始料況 (選填)</label>
-                    <select
-                      value={newMachine.matStatus}
-                      onChange={e => setNewMachine({ ...newMachine, matStatus: e.target.value })}
-                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded focus:outline-none"
-                    >
-                      <option value="">(未設定料況)</option>
-                      {matStatusOptions.map(o => (
-                        <option key={o.id} value={o.label}>{o.label}</option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="pt-2 flex justify-end space-x-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowAddModal(false)}
-                      className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-4 py-2 rounded border border-slate-700"
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="submit"
-                      className="bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold px-4 py-2 rounded shadow"
-                    >
-                      確定新增
-                    </button>
-                  </div>
-                </form>
-              </div>
-            </div>
-          )}
-
-          {/* Change Password Modal */}
-          {showChangePwModal && (
-            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-sm w-full p-5 shadow-2xl space-y-4">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                  <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                    🔒 修改管理員密碼
-                  </h3>
-                  <button onClick={() => setShowChangePwModal(false)} className="text-slate-400 hover:text-white font-bold">
-                    ✕
-                  </button>
-                </div>
-
-                <form onSubmit={handleChangePassword} className="space-y-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">舊密碼</label>
-                    <input
-                      type="password"
-                      required
-                      value={pwForm.oldPw}
-                      onChange={e => setPwForm({ ...pwForm, oldPw: e.target.value })}
-                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-1.5 rounded focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">新密碼 (最少 4 個字元)</label>
-                    <input
-                      type="password"
-                      required
-                      value={pwForm.newPw}
-                      onChange={e => setPwForm({ ...pwForm, newPw: e.target.value })}
-                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-1.5 rounded focus:outline-none"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-slate-300 mb-1">再次確認新密碼</label>
-                    <input
-                      type="password"
-                      required
-                      value={pwForm.confirmPw}
-                      onChange={e => setPwForm({ ...pwForm, confirmPw: e.target.value })}
-                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-1.5 rounded focus:outline-none"
-                    />
-                  </div>
-
-                  {pwError && (
-                    <div className="text-[11px] text-rose-400 font-medium">
-                      ⚠️ {pwError}
                     </div>
-                  )}
 
-                  <div className="pt-2 flex justify-end space-x-2">
-                    <button
-                      type="button"
-                      onClick={() => setShowChangePwModal(false)}
-                      className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-4 py-1.5 rounded border border-slate-700"
-                    >
-                      取消
-                    </button>
-                    <button
-                      type="submit"
-                      className="bg-purple-600 hover:bg-purple-500 text-white text-xs font-bold px-4 py-1.5 rounded shadow"
-                    >
-                      更換密碼
-                    </button>
-                  </div>
-                </form>
-              </div>
-            </div>
-          )}
-
-          {/* Employee Resignation Modal */}
-          {showResignModal && (
-            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
-              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-lg w-full p-5 shadow-2xl flex flex-col h-[80vh] max-h-[600px]">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-800 shrink-0">
-                  <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                    👋 員工離職管理
-                  </h3>
-                  <button onClick={() => setShowResignModal(false)} className="text-slate-400 hover:text-white font-bold">
-                    ✕
-                  </button>
-                </div>
-
-                <div className="py-4 shrink-0 border-b border-slate-800">
-                  <form onSubmit={handleAddResignation} className="flex flex-col sm:flex-row items-end gap-3">
-                    <div className="flex-1 w-full">
-                      <label className="block text-xs font-bold text-slate-300 mb-1">選擇員工</label>
-                      <select
-                        required
-                        value={resignForm.name}
-                        onChange={e => setResignForm({ ...resignForm, name: e.target.value })}
-                        className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded focus:outline-none"
-                      >
-                        <option value="">請選擇員工...</option>
-                        {allEmployees.map(emp => (
-                          <option key={emp} value={emp}>{emp}</option>
-                        ))}
-                      </select>
-                    </div>
-                    <div className="flex-1 w-full">
-                      <label className="block text-xs font-bold text-slate-300 mb-1">離職生效日</label>
+                    <div>
+                      <label className="block text-slate-400 font-semibold mb-1">機台名稱 / 編號</label>
                       <input
-                        type="date"
+                        type="text"
                         required
-                        value={resignForm.date}
-                        onChange={e => setResignForm({ ...resignForm, date: e.target.value })}
-                        className="w-full bg-slate-950 border border-slate-700 text-slate-100 text-xs px-2.5 py-2 rounded focus:outline-none font-mono"
+                        placeholder="例如：W46、RW20..."
+                        value={newMachine.name}
+                        onChange={e => setNewMachine({ ...newMachine, name: e.target.value })}
+                        className="w-full bg-slate-950 border border-slate-700 text-slate-100 px-2.5 py-2 rounded focus:outline-none focus:border-blue-500"
                       />
                     </div>
-                    <button type="submit" className="bg-rose-700 hover:bg-rose-600 text-white text-xs font-bold px-4 py-2 rounded shadow shrink-0 w-full sm:w-auto">
-                      設定離職
-                    </button>
+
+                    <div className="flex justify-end space-x-2 pt-3 border-t border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setShowAddModal(false)}
+                        className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3.5 py-1.5 rounded border border-slate-700"
+                      >
+                        取消
+                      </button>
+                      <button
+                        type="submit"
+                        className="bg-blue-600 hover:bg-blue-500 text-white px-4 py-1.5 rounded font-semibold shadow"
+                      >
+                        確認新增
+                      </button>
+                    </div>
                   </form>
-                  <p className="text-[10px] text-slate-400 mt-2">
-                    設定後，該員工在「生效日（含）之後」的所有排班與指派清單中將自動隱藏，不影響歷史紀錄。
-                  </p>
-                </div>
+                ) : (
+                  <div className="space-y-3 text-xs">
+                    <div className="flex space-x-1.5">
+                      <input
+                        type="text"
+                        placeholder="新類型名稱..."
+                        value={newTypeName}
+                        onChange={e => setNewTypeName(e.target.value)}
+                        className="flex-1 bg-slate-950 border border-slate-700 text-slate-100 px-2.5 py-1.5 rounded focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const t = newTypeName.trim();
+                          if (!t || machineTypes.includes(t)) return;
+                          const updated = [...machineTypes, t];
+                          setMachineTypes(updated);
+                          setNewTypeName("");
+                          pushToSupabase({ machineTypes: updated });
+                        }}
+                        className="bg-blue-600 hover:bg-blue-500 text-white px-3 py-1.5 rounded font-semibold"
+                      >
+                        新增
+                      </button>
+                    </div>
 
-                <div className="flex-1 overflow-y-auto py-3 min-h-0">
-                  <h4 className="text-xs font-bold text-slate-300 mb-2">已設定離職名單</h4>
-                  <div className="space-y-2 pr-1">
-                    {resignedEmployees.length === 0 ? (
-                      <div className="text-center py-6 text-slate-500 text-xs border border-slate-800 rounded bg-slate-950/50">
-                        尚無任何離職紀錄
-                      </div>
-                    ) : (
-                      resignedEmployees.map(r => (
-                        <div key={r.name} className="flex items-center justify-between p-2.5 bg-slate-950 border border-slate-800 rounded-lg">
-                          <div>
-                            <div className="text-sm font-bold text-slate-200">{r.name}</div>
-                            <div className="text-xs text-rose-400 mt-0.5">生效日: {r.resignDate}</div>
+                    <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                      {machineTypes.map((t, idx) => (
+                        <div key={idx} className="flex items-center justify-between bg-slate-950 border border-slate-800 px-2.5 py-1.5 rounded">
+                          {editingTypeIndex === idx ? (
+                            <input
+                              type="text"
+                              value={editingTypeValue}
+                              onChange={e => setEditingTypeValue(e.target.value)}
+                              className="bg-slate-900 border border-blue-500 text-slate-100 px-1.5 py-0.5 rounded flex-1 mr-2"
+                              autoFocus
+                            />
+                          ) : (
+                            <span className="text-slate-200">{t}</span>
+                          )}
+                          <div className="space-x-2">
+                            {editingTypeIndex === idx ? (
+                              <button
+                                onClick={() => {
+                                  if (!editingTypeValue.trim()) return;
+                                  const updated = [...machineTypes];
+                                  updated[idx] = editingTypeValue.trim();
+                                  setMachineTypes(updated);
+                                  setEditingTypeIndex(null);
+                                  pushToSupabase({ machineTypes: updated });
+                                }}
+                                className="text-emerald-400 hover:underline font-bold"
+                              >
+                                儲存
+                              </button>
+                            ) : (
+                              <button
+                                onClick={() => {
+                                  setEditingTypeIndex(idx);
+                                  setEditingTypeValue(t);
+                                }}
+                                className="text-slate-400 hover:text-blue-300"
+                              >
+                                編輯
+                              </button>
+                            )}
+                            <button
+                              onClick={() => {
+                                const updated = machineTypes.filter((_, i) => i !== idx);
+                                setMachineTypes(updated);
+                                pushToSupabase({ machineTypes: updated });
+                              }}
+                              className="text-slate-500 hover:text-red-400"
+                            >
+                              刪除
+                            </button>
                           </div>
-                          <button
-                            onClick={() => handleRemoveResignation(r.name)}
-                            className="text-slate-400 hover:text-white bg-slate-800 hover:bg-slate-700 px-3 py-1 rounded text-xs transition border border-slate-700 hover:border-slate-500"
-                          >
-                            復職 / 刪除紀錄
-                          </button>
                         </div>
-                      ))
-                    )}
-                  </div>
-                </div>
+                      ))}
+                    </div>
 
-                <div className="pt-3 border-t border-slate-800 flex justify-end shrink-0">
-                  <button
-                    onClick={() => setShowResignModal(false)}
-                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-4 py-2 rounded border border-slate-700"
-                  >
-                    關閉
-                  </button>
-                </div>
+                    <div className="flex justify-end pt-2 border-t border-slate-800">
+                      <button
+                        type="button"
+                        onClick={() => setIsManagingTypes(false)}
+                        className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-1.5 rounded border border-slate-700"
+                      >
+                        返回新增機台
+                      </button>
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           )}
@@ -5413,38 +5393,159 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
           {machineColorModal.open && (
             <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
               <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-xs w-full p-5 shadow-2xl space-y-4">
-                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
-                  <h3 className="text-base font-bold text-slate-100 flex items-center gap-2">
-                    🎨 設定機台顏色
-                  </h3>
-                  <button onClick={() => setMachineColorModal({ open: false, machineId: null })} className="text-slate-400 hover:text-white font-bold">
-                    ✕
-                  </button>
+                <div className="flex items-center justify-between pb-2 border-b border-slate-800">
+                  <h3 className="text-sm font-bold text-slate-100">🎨 設定機台顯示顏色</h3>
+                  <button onClick={() => setMachineColorModal({ open: false, machineId: null })} className="text-slate-400 hover:text-white">✕</button>
                 </div>
-                
-                <div className="text-[11px] text-slate-400 mb-2">請為該機台名稱選擇一個辨識顏色：</div>
-                
                 <div className="grid grid-cols-2 gap-2">
-                  {MACHINE_NAME_COLORS.map(color => (
+                  {MACHINE_NAME_COLORS.map(c => (
                     <button
-                      key={color.value}
-                      onClick={() => handleUpdateMachineColor(machineColorModal.machineId, color.value)}
-                      className="flex items-center space-x-2 p-2 rounded-lg border border-slate-700 hover:bg-slate-800 transition"
+                      key={c.value}
+                      onClick={() => handleUpdateMachineColor(machineColorModal.machineId, c.value)}
+                      className="flex items-center space-x-2 p-2 rounded border border-slate-800 bg-slate-950 hover:bg-slate-800 text-xs transition"
                     >
-                      <span className={`w-3 h-3 rounded-full ${color.bg}`}></span>
-                      <span className={`text-xs font-bold ${color.value}`}>{color.label}</span>
+                      <span className={`w-3 h-3 rounded-full ${c.bg}`}></span>
+                      <span className={c.value}>{c.label}</span>
                     </button>
                   ))}
                 </div>
+              </div>
+            </div>
+          )}
 
-                <div className="pt-3 border-t border-slate-800 flex justify-end">
+          {/* Employee Resignation Management Modal */}
+          {showResignModal && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-md w-full p-5 shadow-2xl space-y-4">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                  <h3 className="text-base font-bold text-slate-100">👋 員工離職設定</h3>
+                  <button onClick={() => setShowResignModal(false)} className="text-slate-400 hover:text-white font-bold">✕</button>
+                </div>
+
+                <form onSubmit={handleAddResignation} className="space-y-3 text-xs bg-slate-950 p-3 rounded-lg border border-slate-800">
+                  <div>
+                    <label className="block text-slate-400 font-semibold mb-1">選擇員工</label>
+                    <select
+                      required
+                      value={resignForm.name}
+                      onChange={e => setResignForm({ ...resignForm, name: e.target.value })}
+                      className="w-full bg-slate-900 border border-slate-700 text-slate-100 px-2.5 py-1.5 rounded"
+                    >
+                      <option value="">-- 請選擇員工 --</option>
+                      {allEmployees.map(name => (
+                        <option key={name} value={name}>{name}</option>
+                      ))}
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 font-semibold mb-1">離職生效日期 (含當日起不出現在點名表)</label>
+                    <input
+                      type="date"
+                      required
+                      value={resignForm.date}
+                      onChange={e => setResignForm({ ...resignForm, date: e.target.value })}
+                      className="w-full bg-slate-900 border border-slate-700 text-slate-100 px-2.5 py-1.5 rounded font-mono"
+                    />
+                  </div>
                   <button
-                    onClick={() => setMachineColorModal({ open: false, machineId: null })}
-                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs px-4 py-1.5 rounded border border-slate-700"
+                    type="submit"
+                    className="w-full bg-rose-700 hover:bg-rose-600 text-white py-1.5 rounded font-semibold shadow"
                   >
-                    取消
+                    設定離職
+                  </button>
+                </form>
+
+                <div className="space-y-1.5 max-h-48 overflow-y-auto text-xs">
+                  <div className="font-semibold text-slate-400">已設定離職人員清單：</div>
+                  {resignedEmployees.length === 0 ? (
+                    <div className="text-slate-500 py-3 text-center">目前無離職設定</div>
+                  ) : (
+                    resignedEmployees.map(r => (
+                      <div key={r.name} className="flex items-center justify-between bg-slate-950 px-3 py-2 rounded border border-slate-800">
+                        <div>
+                          <span className="font-bold text-slate-200">{r.name}</span>
+                          <span className="text-slate-400 ml-2 font-mono">生效日: {r.resignDate}</span>
+                        </div>
+                        <button
+                          onClick={() => handleRemoveResignation(r.name)}
+                          className="text-blue-400 hover:underline text-[11px]"
+                        >
+                          取消離職
+                        </button>
+                      </div>
+                    ))
+                  )}
+                </div>
+
+                <div className="flex justify-end pt-2 border-t border-slate-800">
+                  <button
+                    onClick={() => setShowResignModal(false)}
+                    className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-4 py-1.5 rounded text-xs border border-slate-700"
+                  >
+                    關閉
                   </button>
                 </div>
+              </div>
+            </div>
+          )}
+
+          {/* Change Admin Password Modal */}
+          {showChangePwModal && (
+            <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+              <div className="bg-slate-900 border border-slate-700 rounded-xl max-w-sm w-full p-5 shadow-2xl space-y-4">
+                <div className="flex items-center justify-between pb-3 border-b border-slate-800">
+                  <h3 className="text-base font-bold text-slate-100">🔒 修改管理員密碼</h3>
+                  <button onClick={() => setShowChangePwModal(false)} className="text-slate-400 hover:text-white font-bold">✕</button>
+                </div>
+
+                <form onSubmit={handleChangePassword} className="space-y-3 text-xs">
+                  <div>
+                    <label className="block text-slate-400 mb-1">原密碼</label>
+                    <input
+                      type="password"
+                      required
+                      value={pwForm.oldPw}
+                      onChange={e => setPwForm({ ...pwForm, oldPw: e.target.value })}
+                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 px-2.5 py-2 rounded"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">新密碼</label>
+                    <input
+                      type="password"
+                      required
+                      value={pwForm.newPw}
+                      onChange={e => setPwForm({ ...pwForm, newPw: e.target.value })}
+                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 px-2.5 py-2 rounded"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">確認新密碼</label>
+                    <input
+                      type="password"
+                      required
+                      value={pwForm.confirmPw}
+                      onChange={e => setPwForm({ ...pwForm, confirmPw: e.target.value })}
+                      className="w-full bg-slate-950 border border-slate-700 text-slate-100 px-2.5 py-2 rounded"
+                    />
+                  </div>
+                  {pwError && <div className="text-rose-400 font-medium">⚠️ {pwError}</div>}
+                  <div className="flex justify-end space-x-2 pt-2 border-t border-slate-800">
+                    <button
+                      type="button"
+                      onClick={() => setShowChangePwModal(false)}
+                      className="bg-slate-800 hover:bg-slate-700 text-slate-300 px-3.5 py-1.5 rounded border border-slate-700"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="submit"
+                      className="bg-purple-700 hover:bg-purple-600 text-white px-4 py-1.5 rounded font-semibold shadow"
+                    >
+                      更新密碼
+                    </button>
+                  </div>
+                </form>
               </div>
             </div>
           )}
@@ -5453,8 +5554,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
       );
     }
 
-    const container = document.getElementById('root');
-    const root = ReactDOM.createRoot(container);
+    const root = ReactDOM.createRoot(document.getElementById('root'));
     root.render(<App />);
   </script>
 </body>
