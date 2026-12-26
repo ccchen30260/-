@@ -567,13 +567,22 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
       const [editingPlanModelId, setEditingPlanModelId] = useState(null);
       const [editingPlanModelName, setEditingPlanModelName] = useState("");
       const [draggedPlanModelId, setDraggedPlanModelId] = useState(null);
-      // 生產計畫視窗分頁 ('plan' = 生產計畫, 'output' = 每日產出日/夜班)
+      // 生產計畫視窗分頁 ('plan' = 生產計畫, 'output' = 每日產出日/夜班, 'summary' = 區間總產出查詢)
       const [prodPlanTab, setProdPlanTab] = useState("plan");
       // 每日產出 State (依型號與日期_日/夜班記錄實際產出KPCS)
       const [dailyOutputs, setDailyOutputs] = useState(() => {
         const saved = localStorage.getItem("mfg_board_daily_outputs_v1");
         return saved ? JSON.parse(saved) : {};
       });
+
+      // 區間總產出查詢日期狀態
+      const [summaryStartDate, setSummaryStartDate] = useState(() => {
+        const d = new Date();
+        const year = d.getFullYear();
+        const month = String(d.getMonth() + 1).padStart(2, '0');
+        return `${year}-${month}-01`;
+      });
+      const [summaryEndDate, setSummaryEndDate] = useState(() => getTodayStr());
 
       // 匯出每日產出 Excel 視窗與日期區間狀態
       const [showOutputExportModal, setShowOutputExportModal] = useState(false);
@@ -1400,6 +1409,56 @@ CREATE POLICY "Public Full Access" ON public.mfg_board FOR ALL USING (true) WITH
         setShowOutputExportModal(false);
         showNotice(`已成功匯出 Excel：${fileName}`, "success");
       };
+
+      // 計算「區間總產出查詢」統計結果
+      const outputSummaryStats = useMemo(() => {
+        if (!summaryStartDate || !summaryEndDate || summaryStartDate > summaryEndDate) {
+          return { rows: [], totalDay: 0, totalNight: 0, grandTotal: 0, dayCount: 0 };
+        }
+        const [sy, sm, sd] = summaryStartDate.split('-').map(Number);
+        const [ey, em, ed] = summaryEndDate.split('-').map(Number);
+        const startD = new Date(sy, sm - 1, sd);
+        const endD = new Date(ey, em - 1, ed);
+        const diffDays = Math.min(Math.round((endD - startD) / (1000 * 60 * 60 * 24)) + 1, 730);
+
+        const dateStrs = [];
+        for (let i = 0; i < diffDays; i++) {
+          const cur = new Date(startD.getFullYear(), startD.getMonth(), startD.getDate() + i);
+          const dateStr = `${cur.getFullYear()}-${String(cur.getMonth() + 1).padStart(2, '0')}-${String(cur.getDate()).padStart(2, '0')}`;
+          dateStrs.push(dateStr);
+        }
+
+        let totalDay = 0;
+        let totalNight = 0;
+        const rows = productionPlans.map(plan => {
+          const modelOutputs = dailyOutputs[plan.id] || {};
+          let daySum = 0;
+          let nightSum = 0;
+          dateStrs.forEach(dStr => {
+            const dv = parseFloat(modelOutputs[`${dStr}_日`] || 0);
+            const nv = parseFloat(modelOutputs[`${dStr}_夜`] || 0);
+            if (!isNaN(dv)) daySum += dv;
+            if (!isNaN(nv)) nightSum += nv;
+          });
+          totalDay += daySum;
+          totalNight += nightSum;
+          return {
+            id: plan.id,
+            model: plan.model,
+            daySum: Number(daySum.toFixed(2)),
+            nightSum: Number(nightSum.toFixed(2)),
+            totalSum: Number((daySum + nightSum).toFixed(2))
+          };
+        });
+
+        return {
+          rows,
+          totalDay: Number(totalDay.toFixed(2)),
+          totalNight: Number(totalNight.toFixed(2)),
+          grandTotal: Number((totalDay + totalNight).toFixed(2)),
+          dayCount: dateStrs.length
+        };
+      }, [summaryStartDate, summaryEndDate, productionPlans, dailyOutputs]);
 
       const handleAddProdPlanModel = (e) => {
         e.preventDefault();
@@ -3351,7 +3410,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between pb-3 border-b border-slate-800 gap-3 shrink-0">
                   <div className="flex items-center space-x-2.5">
                     <span className="p-2 bg-cyan-950 text-cyan-400 border border-cyan-800 rounded-lg text-lg">
-                      {prodPlanTab === "plan" ? "📅" : "📊"}
+                      {prodPlanTab === "plan" ? "📅" : prodPlanTab === "output" ? "📊" : "🔎"}
                     </span>
                     <div>
                       <div className="flex items-center gap-3 flex-wrap">
@@ -3381,10 +3440,21 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                           >
                             📊 每日產出 (日/夜班)
                           </button>
+                          <button
+                            type="button"
+                            onClick={() => setProdPlanTab("summary")}
+                            className={`px-3 py-1 rounded-md text-xs font-bold transition ${
+                              prodPlanTab === "summary"
+                                ? "bg-amber-600 text-white shadow"
+                                : "text-slate-400 hover:text-slate-200"
+                            }`}
+                          >
+                            🔎 區間總產出查詢
+                          </button>
                         </div>
                       </div>
                       <p className="text-xs text-slate-400 mt-0.5">
-                        單位：<span className="text-cyan-300 font-bold">KPCS</span> ｜ {prodPlanTab === "plan" ? "週日至週六排產計畫（管理員可拖曳型號列或點擊上下箭頭自由調整順序）" : "依型號同步記錄每日「☀️ 日班」與「🌙 夜班」實際產出數量"}
+                        單位：<span className="text-cyan-300 font-bold">KPCS</span> ｜ {prodPlanTab === "plan" ? "週日至週六排產計畫（管理員可拖曳型號列或點擊上下箭頭自由調整順序）" : prodPlanTab === "output" ? "依型號同步記錄每日「☀️ 日班」與「🌙 夜班」實際產出數量" : "自訂開始與結束日期，即時統計各型號日/夜班累計總產出"}
                       </p>
                     </div>
                   </div>
@@ -3400,24 +3470,28 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                         📥 匯出 Excel
                       </button>
                     )}
-                    <button
-                      onClick={() => shiftProdPlanWeek(-1)}
-                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg border border-slate-700 font-semibold transition"
-                    >
-                      ◀ 上一週
-                    </button>
-                    <button
-                      onClick={jumpToCurrentWeekPlan}
-                      className="bg-cyan-900/70 hover:bg-cyan-800 text-cyan-200 text-xs px-3 py-1.5 rounded-lg border border-cyan-700 font-bold transition"
-                    >
-                      本週
-                    </button>
-                    <button
-                      onClick={() => shiftProdPlanWeek(1)}
-                      className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg border border-slate-700 font-semibold transition"
-                    >
-                      下一週 ▶
-                    </button>
+                    {prodPlanTab !== "summary" && (
+                      <>
+                        <button
+                          onClick={() => shiftProdPlanWeek(-1)}
+                          className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg border border-slate-700 font-semibold transition"
+                        >
+                          ◀ 上一週
+                        </button>
+                        <button
+                          onClick={jumpToCurrentWeekPlan}
+                          className="bg-cyan-900/70 hover:bg-cyan-800 text-cyan-200 text-xs px-3 py-1.5 rounded-lg border border-cyan-700 font-bold transition"
+                        >
+                          本週
+                        </button>
+                        <button
+                          onClick={() => shiftProdPlanWeek(1)}
+                          className="bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs px-3 py-1.5 rounded-lg border border-slate-700 font-semibold transition"
+                        >
+                          下一週 ▶
+                        </button>
+                      </>
+                    )}
                     <button 
                       onClick={() => setShowProdPlanModal(false)}
                       className="text-slate-400 hover:text-white font-bold p-2 text-xl hover:bg-slate-800 rounded-lg transition ml-2"
@@ -3653,7 +3727,7 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                     )}
                   </table>
                 </div>
-                ) : (
+                ) : prodPlanTab === "output" ? (
                 <div className="flex-1 overflow-auto border border-slate-700 rounded-xl bg-slate-950 my-3 min-h-0 shadow-inner">
                   <table className="w-full text-left border-collapse min-w-[1080px]">
                     <thead className="sticky top-0 z-10 bg-slate-900 border-b-2 border-slate-700 shadow">
@@ -3911,6 +3985,113 @@ ${assignedList.length > 0 ? assignedList.join("\n") : " (目前尚未派工)"}
                       </tfoot>
                     )}
                   </table>
+                </div>
+                ) : (
+                <div className="flex-1 flex flex-col min-h-0 my-3 space-y-3">
+                  {/* 區間篩選與總計摘要列 */}
+                  <div className="bg-slate-950/90 border border-slate-800 rounded-xl p-3 flex flex-col md:flex-row md:items-center justify-between gap-3 shrink-0">
+                    <div className="flex items-center flex-wrap gap-2 text-xs">
+                      <span className="font-bold text-slate-300">📅 查詢日期區間：</span>
+                      <input
+                        type="date"
+                        value={summaryStartDate}
+                        onChange={e => setSummaryStartDate(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 text-slate-100 px-2.5 py-1.5 rounded-lg font-mono focus:outline-none focus:border-amber-500"
+                      />
+                      <span className="text-slate-400 font-bold">至</span>
+                      <input
+                        type="date"
+                        value={summaryEndDate}
+                        onChange={e => setSummaryEndDate(e.target.value)}
+                        className="bg-slate-900 border border-slate-700 text-slate-100 px-2.5 py-1.5 rounded-lg font-mono focus:outline-none focus:border-amber-500"
+                      />
+                      {prodPlanWeekDays.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setSummaryStartDate(prodPlanWeekDays[0].dateStr);
+                            setSummaryEndDate(prodPlanWeekDays[prodPlanWeekDays.length - 1].dateStr);
+                          }}
+                          className="bg-slate-800 hover:bg-slate-700 text-cyan-300 border border-slate-700 px-2.5 py-1.5 rounded-lg font-semibold transition"
+                        >
+                          帶入目前檢視週
+                        </button>
+                      )}
+                    </div>
+
+                    <div className="flex items-center flex-wrap gap-3 text-xs">
+                      <span className="text-slate-400">
+                        共 <strong className="text-slate-200 font-mono">{outputSummaryStats.dayCount}</strong> 天
+                      </span>
+                      <span className="bg-amber-950/60 border border-amber-800/60 px-2.5 py-1 rounded-lg text-amber-200 font-mono">
+                        ☀️ 日班：{outputSummaryStats.totalDay}
+                      </span>
+                      <span className="bg-indigo-950/60 border border-indigo-800/60 px-2.5 py-1 rounded-lg text-indigo-200 font-mono">
+                        🌙 夜班：{outputSummaryStats.totalNight}
+                      </span>
+                      <span className="bg-emerald-950/80 border border-emerald-700 px-3 py-1 rounded-lg text-emerald-300 font-bold font-mono text-sm">
+                        總產出：{outputSummaryStats.grandTotal} KPCS
+                      </span>
+                    </div>
+                  </div>
+
+                  {/* 區間統計表格 */}
+                  <div className="flex-1 overflow-auto border border-slate-700 rounded-xl bg-slate-950 min-h-0 shadow-inner">
+                    <table className="w-full text-left border-collapse">
+                      <thead className="sticky top-0 z-10 bg-slate-900 border-b-2 border-slate-700 shadow">
+                        <tr>
+                          <th className="p-3 border-r border-slate-700 text-amber-300 font-bold text-sm">型號</th>
+                          <th className="p-3 border-r border-slate-700 text-right text-amber-300 font-bold text-sm w-44">☀️ 日班合計 (KPCS)</th>
+                          <th className="p-3 border-r border-slate-700 text-right text-indigo-300 font-bold text-sm w-44">🌙 夜班合計 (KPCS)</th>
+                          <th className="p-3 text-right text-emerald-300 font-bold text-sm w-48">區間總產出 (KPCS)</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-800">
+                        {outputSummaryStats.rows.length === 0 ? (
+                          <tr>
+                            <td colSpan={4} className="text-center py-12 text-slate-500 text-sm">
+                              {summaryStartDate > summaryEndDate ? "⚠️ 開始日期不能晚於結束日期" : "目前尚無型號資料"}
+                            </td>
+                          </tr>
+                        ) : (
+                          outputSummaryStats.rows.map((row, idx) => (
+                            <tr key={row.id} className={`${idx % 2 === 0 ? "bg-slate-950" : "bg-slate-900/30"} hover:bg-slate-800/50 transition`}>
+                              <td className="p-3 border-r border-slate-700 font-bold font-mono text-base text-slate-100">
+                                {row.model}
+                              </td>
+                              <td className="p-3 border-r border-slate-700 text-right font-mono text-sm font-bold text-amber-200">
+                                {row.daySum > 0 ? row.daySum : "-"}
+                              </td>
+                              <td className="p-3 border-r border-slate-700 text-right font-mono text-sm font-bold text-indigo-200">
+                                {row.nightSum > 0 ? row.nightSum : "-"}
+                              </td>
+                              <td className="p-3 text-right font-mono text-base font-black text-emerald-300">
+                                {row.totalSum > 0 ? row.totalSum : "-"}
+                              </td>
+                            </tr>
+                          ))
+                        )}
+                      </tbody>
+                      {outputSummaryStats.rows.length > 0 && (
+                        <tfoot className="sticky bottom-0 z-10 bg-slate-900 border-t-2 border-slate-600 shadow-lg">
+                          <tr>
+                            <td className="p-3 border-r border-slate-700 font-bold text-slate-200 text-sm">
+                              全部型號合計
+                            </td>
+                            <td className="p-3 border-r border-slate-700 text-right font-mono font-bold text-amber-300 text-sm">
+                              {outputSummaryStats.totalDay > 0 ? outputSummaryStats.totalDay : "-"}
+                            </td>
+                            <td className="p-3 border-r border-slate-700 text-right font-mono font-bold text-indigo-300 text-sm">
+                              {outputSummaryStats.totalNight > 0 ? outputSummaryStats.totalNight : "-"}
+                            </td>
+                            <td className="p-3 text-right font-mono font-black text-emerald-300 text-base">
+                              {outputSummaryStats.grandTotal > 0 ? outputSummaryStats.grandTotal : "-"}
+                            </td>
+                          </tr>
+                        </tfoot>
+                      )}
+                    </table>
+                  </div>
                 </div>
                 )}
 
